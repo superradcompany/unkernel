@@ -278,6 +278,8 @@ export class WorkerKernel implements KernelHandle {
 	#profiles = new Map<number, (r: ProfileReport | undefined) => void>();
 	#nextProfile = 1;
 	#profile: ProfileReport | undefined;
+	#cpuResizes = new Map<number, { resolve: (cpus: number) => void; reject: (e: Error) => void }>();
+	#nextCpuResize = 1;
 	/**
 	 * Snapshots asked of the worker, by id. With a commit: the snapshot the
 	 * worker holds the kernel for ("snapshot-held"), the commit's signal, and
@@ -609,6 +611,14 @@ export class WorkerKernel implements KernelHandle {
 			this.#profiles.get(m.id)?.(m.report);
 			this.#profiles.delete(m.id);
 			break;
+		case "set-cpus-result": {
+			const w = this.#cpuResizes.get(m.id);
+			this.#cpuResizes.delete(m.id);
+			if (!w) break;
+			if (m.ok) w.resolve(m.cpus);
+			else w.reject(new Error(m.error));
+			break;
+		}
 		case "exit":
 			this.#setStats(m.stats);
 			this.#disks = m.disks;
@@ -778,6 +788,16 @@ export class WorkerKernel implements KernelHandle {
 		if (this.#shared) this.#shared.resize(cols, rows);
 		else this.#endpoint.post({ t: "resize", cols, rows });
 		if (typeof this.#displayOpt === "function") this.#sendDisplaySize(false);
+	}
+
+	/** Live CPU hotplug: bring online guest CPUs up or down within 1..maxCpus. */
+	setCpus(cpus: number, opts?: { timeout?: number }): Promise<number> {
+		if (this.#result) return Promise.reject(new Error(`cpu hotplug: the kernel has ended (${this.#result.reason})`));
+		const id = this.#nextCpuResize++;
+		return new Promise((resolve, reject) => {
+			this.#cpuResizes.set(id, { resolve, reject });
+			this.#endpoint.post({ t: "set-cpus", id, cpus, timeout: opts?.timeout });
+		});
 	}
 
 	/**
@@ -1242,7 +1262,10 @@ export class WorkerKernel implements KernelHandle {
  */
 export async function createKernelInWorker(platform: Platform, opts: CreateKernelOptions & { compileInWorker?: boolean; shared?: boolean; transferRestore?: boolean }, progress: (p: BootProgress) => void, gpu?: GpuRenderer, mounts: ReturnType<typeof parseMounts> = [], cameraStore?: CameraFrameStore): Promise<WorkerKernel> {
 	const { signal } = opts;
-	const src = opts.kernel ?? platform.defaultKernel();
+	const wantMemory64 = opts.memory64 === true
+		|| (opts.restore ? opts.restore.memory64 : (opts.memoryMiB ?? 0) >= 4096);
+	const src = opts.kernel ?? (wantMemory64 ? platform.defaultKernel64?.() : undefined) ?? platform.defaultKernel();
+	const wantSmp = Math.max(opts.cpus ?? 1, opts.maxCpus ?? 1) > 1;
 	const compileHere = !opts.compileInWorker && !(src instanceof WebAssembly.Module);
 	const log = opts.log ?? ((m: string) => console.error(m));
 	const canShare = opts.shared !== false && sharedMemoryAvailable();
@@ -1250,7 +1273,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		throw new BootError("support", "createKernel({ worker: true, shared: true }): SharedArrayBuffer cannot be used here (a browser page must be cross-origin isolated: COOP same-origin and COEP require-corp)");
 	const shared = canShare ? newSharedControl() : undefined;
 	// More than one CPU: their console output comes here through a shared ring (unused if the kernel gets one CPU).
-	const consoleRing = shared && (opts.cpus ?? 1) > 1 ? newConsoleRing() : undefined;
+	const consoleRing = shared && wantSmp ? newConsoleRing() : undefined;
 	const soundObj = typeof opts.sound === "object" ? opts.sound : undefined;
 	const soundRing = shared && soundObj && (soundObj.onChunk || soundObj.onRing) ? createSoundRing() : undefined;
 	if (soundObj?.onRing && !soundObj.onChunk && !soundRing) log("[sound] onRing needs shared memory, and the sink has no onChunk: no PCM is delivered");
@@ -1286,7 +1309,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			if (!compileHere) return toWorkerSource(src, platform, "kernel", progress, inputSignal);
 			const t0 = performance.now();
 			progress({ stage: "compile" });
-			const kernel = await loadKernelModule(src, { what: "kernel", readFile: platform.readFile, onProgress: progress, signal: inputSignal, smp: (opts.cpus ?? 1) > 1, fetch: kernelFetchOf(opts) });
+			const kernel = await loadKernelModule(src, { what: "kernel", readFile: platform.readFile, onProgress: progress, signal: inputSignal, smp: wantSmp, fetch: kernelFetchOf(opts) });
 			const ms = performance.now() - t0;
 			if (!inputSignal?.aborted) progress({ stage: "compiled", ms, memory64: moduleIsMemory64(kernel) });
 			return [kernel, [], ms];
@@ -1323,6 +1346,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			jit: opts.jit,
 			aslr: opts.aslr,
 			cpus: opts.cpus,
+			maxCpus: opts.maxCpus,
 			consoleSize: opts.consoleSize,
 			statsIntervalMs: STATS_INTERVAL_MS,
 			compileMs,

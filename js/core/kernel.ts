@@ -73,6 +73,8 @@ const IRQ_SNAPSHOT = 8;
 const IRQ_VIRTIO = 10;
 /** With IRQ_SNAPSHOT: sync and drop the file caches before that snapshot (SnapshotOptions.dropCaches). */
 const IRQ_DROP_CACHES = 11;
+/** Host requested a live CPU hotplug target change (wasm_cpu_target / wasm_cpu_hotplug_done). */
+const IRQ_CPUHP = 15;
 const EBUSY = 16;
 const ENOSYS = 38;
 
@@ -255,6 +257,8 @@ export interface KernelConfig {
 	 * Each CPU's kwemu has its own JIT tier (jit applies to all).
 	 */
 	cpus?: number;
+	/** Maximum hotpluggable CPUs (1..MAX_CPUS, default = cpus). Values > 1 boot the SMP kernel. */
+	maxCpus?: number;
 	/** Start a secondary CPU's thread (Platform.spawnCpu); without it an SMP kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
 	/** Why spawnCpu cannot work on this thread (Platform.whyNoCpus), checked once; a reason gives an SMP kernel one CPU. */
@@ -449,16 +453,26 @@ export class Kernel {
 	/** Called with each snapshot at its consistent point, before commit or resolve: adds the host's own state (KernelInstance: `ttys`). */
 	onSnapshot: ((snap: KernelSnapshot) => void) | undefined;
 	/**
-	 * The CPUs the kernel runs on, which wasm_cpu_count offers it:
-	 * KernelConfig.cpus up to MAX_CPUS for an SMP kernel on a thread that
-	 * starts CPU threads, else 1.
+	 * The CPUs the kernel currently runs on online, which wasm_cpu_count offers it at boot:
+	 * KernelConfig.cpus up to maxCpus for an SMP kernel on a thread that
+	 * starts CPU threads, else 1. Updated live by setCpus().
 	 */
 	cpus = 1;
+	/** Maximum possible CPUs reserved for live hotplug (wasm_cpu_max_count). */
+	maxCpus = 1;
+	/** Target online CPU count for the latest live CPU hotplug request (wasm_cpu_target). */
+	cpuTarget = 1;
+	/** Pending setCpus() request waiting for wasm_cpu_hotplug_done(). */
+	cpuHotplugWaiter: { resolve: (online: number) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null;
+	/** Serializes concurrent setCpus() calls. */
+	cpuHotplugQueue: Promise<unknown> = Promise.resolve();
+	/** Whether the compiled module imports wasm_cpu_resume (separates hotplug bring-up from snapshot resume). */
+	hasCpuResume = false;
 	/** Set when `cpus` is fewer than KernelConfig.cpus: how many were asked for, and why. */
 	cpuLimit: CpuLimit | undefined;
-	/** The other CPUs' threads, once started. */
-	secondaries: CpuEndpoint[] = [];
-	/** Their JIT hosts' counters (CpuInit.jitMirror), in the order they started. */
+	/** The other CPUs' threads, keyed by CPU ID (1..maxCpus-1), once started. */
+	secondaries = new Map<number, { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array }>();
+	/** Their JIT hosts' counters (CpuInit.jitMirror), mirrored from active secondaries. */
 	jitMirrors: Float64Array[] = [];
 	/**
 	 * The other CPUs' threads before the kernel starts them (startCpu()):
@@ -506,6 +520,12 @@ export class Kernel {
 			const w = this.snapshotWaiter;
 			this.snapshotWaiter = null;
 			w?.reject(new Error(`snapshot: the kernel ended before its consistent point (${res.reason})`));
+			const hw = this.cpuHotplugWaiter;
+			this.cpuHotplugWaiter = null;
+			if (hw) {
+				clearTimeout(hw.timer);
+				hw.reject(new Error(`cpu hotplug: the kernel ended (${res.reason})`));
+			}
 			// A camera still streaming, or a capture still open: the source lets its device go (a page's
 			// camera or microphone light).
 			this.camera?.close();
@@ -518,31 +538,39 @@ export class Kernel {
 		void this.exited.then((res) => exit.abort(new Error(`the kernel has ended (${res.reason})`)));
 		this.stats = { switches: 0, idles: 0, yields: 0 };
 		this.block = new BlockHost(this, opts.disks ?? []);
-		const smp = WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start");
+		const modImports = WebAssembly.Module.imports(opts.module);
+		const smp = modImports.some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start");
+		this.hasCpuResume = modImports.some((i) => i.module === "unkernel" && i.name === "wasm_cpu_resume");
 		const cpus = Math.max(1, Math.floor(opts.cpus ?? 1));
+		const reqMaxCpus = Math.max(cpus, Math.floor(opts.maxCpus ?? cpus));
 		let limit: CpuLimitReason | undefined;
-		if (cpus > 1 && !smp) {
+		if (reqMaxCpus > 1 && !smp) {
 			// A bundle's UP kernel whose SMP patch was not applied (a Module given as it is), or no SMP kernel at all.
 			const patched = WebAssembly.Module.customSections(opts.module, SMP_PATCH_SECTION).length > 0;
 			limit = patched ? "module-not-smp" : "kernel-not-smp";
-			this.log(`[host] this kernel is not SMP: ${cpus} CPUs asked, it runs on one` +
+			this.log(`[host] this kernel is not SMP: ${reqMaxCpus} CPUs asked, it runs on one` +
 				(patched ? " (its bundle carries the SMP kernel: compile it with loadKernelModule(source, { smp: true }))" : ""));
-		} else if (cpus > 1 && !opts.spawnCpu) {
+		} else if (reqMaxCpus > 1 && !opts.spawnCpu) {
 			limit = "unsupported";
 			this.log("[host] this platform cannot start CPU threads: the SMP kernel runs on one CPU");
 		} else if (smp) {
-			const why = cpus > 1 ? opts.whyNoCpus?.() : undefined;
+			const why = reqMaxCpus > 1 ? opts.whyNoCpus?.() : undefined;
 			if (why) {
 				limit = why.reason;
 				this.log(`[host] cannot start CPU threads here (${why.message}): the SMP kernel runs on one CPU`);
-			} else if (cpus > MAX_CPUS) {
+			} else if (reqMaxCpus > MAX_CPUS) {
 				limit = "max";
-				this.cpus = MAX_CPUS;
-				this.log(`[host] ${cpus} CPUs asked: the SMP kernel runs on at most ${MAX_CPUS}`);
-			} else this.cpus = cpus;
+				this.maxCpus = MAX_CPUS;
+				this.cpus = Math.min(cpus, MAX_CPUS);
+				this.log(`[host] ${reqMaxCpus} CPUs asked: the SMP kernel runs on at most ${MAX_CPUS}`);
+			} else {
+				this.maxCpus = reqMaxCpus;
+				this.cpus = cpus;
+			}
 		}
-		if (limit) this.cpuLimit = { requested: cpus, reason: limit };
-		if (this.cpus > 1) this.initConsoleRing();
+		this.cpuTarget = this.cpus;
+		if (limit) this.cpuLimit = { requested: reqMaxCpus, reason: limit };
+		if (this.maxCpus > 1) this.initConsoleRing();
 		// Memory and its type are read at call time: boot() may retry with
 		// the other memory type. Another CPU's host has a JitHost of its own
 		// (cpu.ts), which mirrors its counters (jitMirrors).
@@ -570,7 +598,8 @@ export class Kernel {
 		void this.exited.then(() => {
 			this.vsock.close();
 			this.shm.close();
-			for (const c of this.secondaries) c.terminate();
+			for (const c of this.secondaries.values()) c.ep.terminate();
+			this.secondaries.clear();
 			for (const c of this.standby.values()) c.ep.terminate();
 			this.standby.clear();
 		});
@@ -620,7 +649,7 @@ export class Kernel {
 	 * happens, at once if it already did, or after `timeoutMs`.
 	 */
 	watchIrqWord(done: () => void, timeoutMs: number): void {
-		if (!this.secondaries.length || this.irqAddr === undefined) return;
+		if (!this.secondaries.size || this.irqAddr === undefined) return;
 		const r = Atomics.waitAsync(new Int32Array(this.memory.buffer), this.irqAddr >> 2, 0, timeoutMs);
 		if (r.async) void r.value.then(done);
 		else if (r.value === "not-equal") queueMicrotask(done);
@@ -671,16 +700,18 @@ export class Kernel {
 	 * the module and wait on their CpuInit.go for their turn. One that
 	 * cannot start then is started at its turn.
 	 */
-	startCpu(cpu: number, idle: bigint): number {
-		if (!this.opts.spawnCpu || cpu < 1 || cpu >= this.cpus || this.result) return -ENOSYS;
-		if (!this.secondaries.length && !this.standby.size) {
+	startCpu(cpu: number, idle: bigint, resume?: boolean): number {
+		if (!this.opts.spawnCpu || cpu < 1 || cpu >= this.maxCpus || this.result) return -ENOSYS;
+		const isResume = resume ?? (this.hasCpuResume ? false : this.restored);
+		// Pre-spawn remaining initial CPUs on the very first bring-up at boot.
+		if (!isResume && !this.secondaries.size && !this.standby.size && cpu < this.cpus) {
 			for (let c = cpu + 1; c < this.cpus; c++) {
 				const go = new Int32Array(new SharedArrayBuffer(16));
-				const started = this.spawnCpuThread(c, 0n, go, false);
+				const started = this.spawnCpuThread(c, 0n, go, false, false);
 				if (started) this.standby.set(c, { ...started, go });
 			}
 		}
-		let waiting = this.standby.get(cpu);
+		let waiting = !isResume ? this.standby.get(cpu) : undefined;
 		if (waiting) {
 			this.standby.delete(cpu);
 			new BigInt64Array(waiting.go.buffer)[1] = idle;
@@ -693,16 +724,83 @@ export class Kernel {
 				waiting = undefined;
 			}
 		}
-		const started = waiting ?? this.spawnCpuThread(cpu, idle, undefined, true);
+		const prev = this.secondaries.get(cpu);
+		if (prev) {
+			this.abandoned.add(prev.ep);
+			prev.ep.terminate();
+			this.secondaries.delete(cpu);
+		}
+		const started = waiting ?? this.spawnCpuThread(cpu, idle, undefined, true, isResume);
 		if (!started) return -ENOSYS;
-		this.secondaries.push(started.ep);
-		this.jitMirrors.push(started.jitMirror);
-		this.block.directCounters.push(started.blockCounters);
+		this.secondaries.set(cpu, started);
+		this.#syncSecondaryMirrors();
 		return 0;
 	}
 
+	/** wasm_cpu_stop(cpu): terminate an offlined secondary CPU's worker thread. */
+	stopCpu(cpu: number): void {
+		const entry = this.secondaries.get(cpu);
+		if (!entry) return;
+		this.abandoned.add(entry.ep);
+		entry.ep.terminate();
+		this.secondaries.delete(cpu);
+		this.#syncSecondaryMirrors();
+	}
+
+	#syncSecondaryMirrors(): void {
+		const sorted = [...this.secondaries.entries()].sort((a, b) => a[0] - b[0]);
+		this.jitMirrors = sorted.map(([, v]) => v.jitMirror);
+		this.block.directCounters = sorted.map(([, v]) => v.blockCounters);
+	}
+
+	/** Live CPU hotplug: bring guest online CPUs up or down within 1..maxCpus. */
+	setCpus(target: number, opts: { timeout?: number } = {}): Promise<number> {
+		const run = async (): Promise<number> => {
+			if (this.result) throw new Error(`cpu hotplug: the kernel has ended (${this.result.reason})`);
+			if (!Number.isInteger(target) || target < 1 || target > this.maxCpus) {
+				throw new Error(`cpu hotplug: target ${target} is outside 1..${this.maxCpus}`);
+			}
+			const hasHotplug = WebAssembly.Module.imports(this.opts.module).some(
+				(i) => i.module === "unkernel" && i.name === "wasm_cpu_target",
+			);
+			if (!hasHotplug) {
+				if (target === this.cpus) return this.cpus;
+				throw new Error("cpu hotplug: this kernel build does not support live CPU hotplug");
+			}
+			const timeoutMs = opts.timeout ?? 30_000;
+			return await new Promise<number>((resolve, reject) => {
+				const timer = setTimeout(() => {
+					if (this.cpuHotplugWaiter?.timer === timer) {
+						this.cpuHotplugWaiter = null;
+						reject(new Error(`cpu hotplug: timed out after ${timeoutMs} ms waiting for ${target} CPUs`));
+					}
+				}, timeoutMs);
+				this.cpuHotplugWaiter = { resolve, reject, timer };
+				this.cpuTarget = target;
+				this.raiseIrq(IRQ_CPUHP);
+			});
+		};
+		const next = this.cpuHotplugQueue.then(run, run);
+		this.cpuHotplugQueue = next.catch(() => {});
+		return next;
+	}
+
+	/** wasm_cpu_hotplug_done(online, err): kernel finished processing a live CPU hotplug request. */
+	onCpuHotplugDone(online: number, err: number): void {
+		if (online >= 1) this.cpus = online;
+		const w = this.cpuHotplugWaiter;
+		this.cpuHotplugWaiter = null;
+		if (!w) return;
+		clearTimeout(w.timer);
+		if (err !== 0) {
+			w.reject(new Error(`cpu hotplug failed with errno ${err} (online CPUs: ${online})`));
+		} else {
+			w.resolve(online);
+		}
+	}
+
 	/** Start CPU `cpu`'s thread (Platform.spawnCpu); undefined, logged, if the platform cannot. */
-	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean): { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array } | undefined {
+	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean, resume: boolean): { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array } | undefined {
 		const spawn = this.opts.spawnCpu!;
 		const flag = this.exports?.__wasm_init_memory_flag;
 		const jitMirror = new Float64Array(new SharedArrayBuffer(JIT_MIRROR_WORDS * 8));
@@ -710,12 +808,11 @@ export class Kernel {
 		let ep: CpuEndpoint;
 		try {
 			ep = spawn({
-				cpu, idle, go, module: this.opts.module, memory: this.memory, cpus: this.cpus,
+				cpu, idle, go, module: this.opts.module, memory: this.memory, cpus: this.cpus, maxCpus: this.maxCpus,
 				initFlag: flag instanceof WebAssembly.Global ? Number(flag.value) : 0,
 				irqWord0: this.irqAddr ?? 0,
 				epochMs: performance.timeOrigin - this.wasi.monoOffset, clock: this.sharedClock(),
-				// A restored kernel starts its CPUs only to resume them (__kw_resume).
-				resume: this.restored,
+				resume,
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
 				blocks: this.block.directDisks(), blockCounters,
@@ -736,10 +833,10 @@ export class Kernel {
 			return true;
 		};
 		ep.listen({
-			message: (m) => { if (m.t !== "fatal" || !dropped(m.msg)) this.onCpuMessage(m); },
+			message: (m) => { if (!this.abandoned.has(ep) && (m.t !== "fatal" || !dropped(m.msg))) this.onCpuMessage(m); },
 			error: (e) => {
 				const msg = `CPU ${cpu}: ${errorText(e)}`;
-				if (!dropped(msg)) this.fatal(msg);
+				if (!this.abandoned.has(ep) && !dropped(msg)) this.fatal(msg);
 			},
 		});
 		return { ep, jitMirror, blockCounters };
@@ -823,6 +920,9 @@ export class Kernel {
 
 	onCpuMessage(m: CpuMessage): void {
 		switch (m.t) {
+			case "offline":
+				// Secondary CPU cleanly completed arch_cpu_idle_dead(); CPU 0 terminates it in wasm_cpu_stop.
+				break;
 			case "out":
 				this.conRing?.batchTaken();
 				this.conDeliver(m);
@@ -1253,7 +1353,13 @@ export class Kernel {
 				return flag instanceof WebAssembly.Global ? BigInt(flag.value) : 0n;
 			},
 			wasm_cpu_count: (): number => k.cpus,
-			wasm_cpu_start: (cpu: number, idle: bigint): number => k.startCpu(cpu, idle),
+			wasm_cpu_max_count: (): number => k.maxCpus,
+			wasm_cpu_target: (): number => k.cpuTarget,
+			wasm_cpu_start: (cpu: number, idle: bigint): number => k.startCpu(cpu, idle, false),
+			wasm_cpu_resume: (cpu: number, idle: bigint): number => k.startCpu(cpu, idle, true),
+			wasm_cpu_stop: (cpu: number): void => k.stopCpu(cpu),
+			wasm_cpu_hotplug_done: (online: number, err: number): void => k.onCpuHotplugDone(online, err),
+			wasm_cpu_dead: (): void => {},
 			// The task started on a fresh stack on another CPU: its old one
 			// here never runs again (kernel process.c, kw_stack_drain()).
 			wasm_stack_drop(task: bigint): void {

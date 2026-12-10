@@ -1,12 +1,12 @@
 {
   "name": "unkernel",
-  "version": "0.3.0",
+  "version": "0.3.0-superrad.1",
   "description": "Linux on WebAssembly: boot Alpine, Debian or your own aarch64 Linux userland in Node or the browser",
   "license": "MIT AND GPL-2.0-only",
   "author": "Pooya Parsa <pooya@pi0.io>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/pithings/unkernel.git"
+    "url": "git+https://github.com/superradcompany/unkernel.git"
   },
   "type": "module",
   "sideEffects": false,
@@ -30,6 +30,7 @@
       "default": "./dist/web.mjs"
     },
     "./unkernel.wasm": "./dist/unkernel.wasm",
+    "./unkernel-m64.wasm": "./dist/unkernel-m64.wasm",
     "./virgl.mjs": "./dist/virgl.mjs",
     "./virgl.wasm": "./dist/virgl.wasm",
     "./kwvk-naga.wasm": "./dist/kwvk-naga.wasm",

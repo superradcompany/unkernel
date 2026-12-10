@@ -1,0 +1,543 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel <unkernel@superradcompany.com>
+Date: Thu, 10 Dec 2026 12:48:22 -0500
+Subject: [PATCH] wasm: smp: support CONFIG_HOTPLUG_CPU and live CPU hotplug
+
+---
+ arch/wasm/Kconfig               |   7 ++
+ arch/wasm/configs/kw_smp.config |   1 +
+ arch/wasm/include/asm/irq.h     |   1 +
+ arch/wasm/include/asm/smp.h     |   7 ++
+ arch/wasm/include/asm/time.h    |   3 +-
+ arch/wasm/include/asm/wasm.h    |  33 +++++-
+ arch/wasm/kernel/park.c         |   2 +-
+ arch/wasm/kernel/process.c      |   5 +
+ arch/wasm/kernel/smp.c          | 181 +++++++++++++++++++++++++++++++-
+ arch/wasm/kernel/time.c         |   6 ++
+ kernel/sched/core.c             |  34 ++++--
+ kernel/smpboot.c                |   4 +
+ 12 files changed, 266 insertions(+), 18 deletions(-)
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -46,6 +46,8 @@ config WASM
+ 	select GENERIC_SMP_IDLE_THREAD if SMP
+ 	select ARCH_USE_QUEUED_RWLOCKS if SMP
+ 	select ARCH_TASKS_STAY_ON_CPU if SMP
++	select HOTPLUG_CPU if SMP
++	select HOTPLUG_CORE_SYNC_DEAD if HOTPLUG_CPU
+ 
+ # arm64 ELF userspace runs on the kwemu software CPU with real page tables
+ # (fork, mmap, copy-on-write). The original linux-wasm NOMMU mode (programs
+@@ -71,6 +73,11 @@ config SMP
+ 	  (KW_PARK) work on SMP too; a snapshot restores only with the
+ 	  CPU count it was saved with.
+ 
++config HOTPLUG_CPU
++	def_bool y
++	depends on SMP
++	select HOTPLUG_CORE_SYNC_DEAD
++
+ # Parking every task on demand (arch/wasm/kernel/park.c, linux/kw_park.h),
+ # and the snapshots built on it (kernel.md, Parking).
+ config KW_PARK
+diff --git a/arch/wasm/configs/kw_smp.config b/arch/wasm/configs/kw_smp.config
+--- a/arch/wasm/configs/kw_smp.config
++++ b/arch/wasm/configs/kw_smp.config
+@@ -1,6 +1,7 @@
+ # unkernel SMP build: merged over kw_defconfig (make kw_defconfig kw_smp.config).
+ # One wasm instance per CPU on a shared memory; see arch/wasm/Kconfig, SMP.
+ CONFIG_SMP=y
++CONFIG_HOTPLUG_CPU=y
+ CONFIG_NR_CPUS=16
+ 
+ # A Kubernetes node (k3s refuses to start without cpuset, which needs SMP),
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -20,6 +20,7 @@
+ #define WASM_IRQ_SERIAL			12	/* host: a kwserial port has events (data, room, signals, errors) */
+ #define WASM_IRQ_USB			13	/* host: kwusb transfers completed, or a port changed */
+ #define WASM_IRQ_BT			14	/* host: kwbt packets received, room to send, or a controller attached or detached */
++#define WASM_IRQ_CPUHP			15	/* host: live CPU hotplug target changed */
+ 
+ /*
+  * SMP: inter-processor interrupts are bits of the target CPU's pending word
+diff --git a/arch/wasm/include/asm/smp.h b/arch/wasm/include/asm/smp.h
+--- a/arch/wasm/include/asm/smp.h
++++ b/arch/wasm/include/asm/smp.h
+@@ -50,8 +50,15 @@ asmlinkage void __noreturn kw_secondary_start(void);
+ asmlinkage void __noreturn kw_secondary_restart(void);
+ /* A restored snapshot (park.c): forget every CPU's stacks to drop (process.c). */
+ void kw_stack_drops_reset(void);
++void kw_stack_drops_reset_cpu(unsigned int cpu);
+ /* ... and every other CPU's pending interrupts (irq.c). */
+ void kw_irq_words_reset(void);
++#ifdef CONFIG_HOTPLUG_CPU
++int __cpu_disable(void);
++static inline void __cpu_die(unsigned int cpu)
++{
++}
++#endif
+ #else
+ static inline void kw_smp_init_cpus(void)
+ {
+diff --git a/arch/wasm/include/asm/time.h b/arch/wasm/include/asm/time.h
+--- a/arch/wasm/include/asm/time.h
++++ b/arch/wasm/include/asm/time.h
+@@ -9,8 +9,9 @@
+ /* Expiry (monotonic ns) of this CPU's one-shot clockevent, or -1. */
+ DECLARE_PER_CPU(long long, kw_timer_expiry);
+ #define wasm_timer_expiry (*this_cpu_ptr(&kw_timer_expiry))
+-/* A secondary CPU starts its clockevent (smp.c). */
++/* A secondary CPU starts/stops its clockevent (smp.c). */
+ void kw_timer_start_cpu(void);
++void kw_timer_stop_cpu(void);
+ #else
+ /* Expiry (monotonic ns) of the one-shot clockevent, or -1. */
+ extern long long wasm_timer_expiry;
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -93,21 +93,44 @@ struct task_struct *wasm_switch_to(struct task_struct *prev,
+ unsigned long wasm_init_flag(void)
+ 	__unkernel_import(wasm_init_flag);
+ 
+-/* How many CPUs the host offers (at least 1: this one). */
++/* How many CPUs the host brings online at boot (at least 1: this one). */
+ int wasm_cpu_count(void)
+ 	__unkernel_import(wasm_cpu_count);
+ 
++/* Maximum hotpluggable CPUs reserved at boot (1..NR_CPUS). */
++int wasm_cpu_max_count(void)
++	__unkernel_import(wasm_cpu_max_count);
++
+ /*
+  * Start CPU @cpu: the host creates another instance of this module on the
+  * same memory, in its own thread (a worker), and calls the export
+- * kw_secondary_entry(@idle) there, or kw_secondary_resume(@idle) in a
+- * restored snapshot (the host knows it restored one). Returns 0, or a
+- * negative errno if it cannot. Called on CPU 0 from __cpu_up(), and from
+- * __kw_resume() for each CPU that was online (park.c).
++ * kw_secondary_entry(@idle) there. Returns 0, or a negative errno.
+  */
+ int wasm_cpu_start(int cpu, struct task_struct *idle)
+ 	__unkernel_import(wasm_cpu_start);
+ 
++/*
++ * Resume CPU @cpu after a snapshot restore: enters kw_secondary_resume(@idle).
++ */
++int wasm_cpu_resume(int cpu, struct task_struct *idle)
++	__unkernel_import(wasm_cpu_resume);
++
++/* Terminate an offlined secondary CPU's host worker thread (CPU 0 only). */
++void wasm_cpu_stop(int cpu)
++	__unkernel_import(wasm_cpu_stop);
++
++/* (JSPI) Secondary CPU finished arch_cpu_idle_dead(); park cleanly until stopped. */
++void __noreturn wasm_cpu_dead(void)
++	__unkernel_import(wasm_cpu_dead);
++
++/* Desired online CPU count requested by the host via WASM_IRQ_CPUHP. */
++int wasm_cpu_target(void)
++	__unkernel_import(wasm_cpu_target);
++
++/* Notify host that a WASM_IRQ_CPUHP hotplug request completed. */
++void wasm_cpu_hotplug_done(int online, int err)
++	__unkernel_import(wasm_cpu_hotplug_done);
++
+ /*
+  * @task's suspended stack in this CPU's thread will never run: the task
+  * started on a fresh stack on another CPU (process.c). The host forgets
+diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
+--- a/arch/wasm/kernel/park.c
++++ b/arch/wasm/kernel/park.c
+@@ -1035,7 +1035,7 @@ asmlinkage void __noreturn __kw_resume(void)
+ 		if (!cpu)
+ 			continue;
+ 		/* Its tasks are held there: without it they could never run. */
+-		err = wasm_cpu_start(cpu, idle_task(cpu));
++		err = wasm_cpu_resume(cpu, idle_task(cpu));
+ 		if (err)
+ 			panic("park: the host cannot start CPU%d again after the restore (%d)",
+ 			      cpu, err);
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -134,6 +134,11 @@ void kw_stack_drops_reset(void)
+ 		WRITE_ONCE(per_cpu_ptr(&kw_stack_drops, cpu)->n, 0);
+ }
+ 
++void kw_stack_drops_reset_cpu(unsigned int cpu)
++{
++	WRITE_ONCE(per_cpu_ptr(&kw_stack_drops, cpu)->n, 0);
++}
++
+ static int kw_move_show(struct seq_file *m, void *v)
+ {
+ 	struct kw_move_stats s = { };
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -18,10 +18,16 @@
+  */
+ 
+ #include <linux/cpu.h>
++#include <linux/cpuhotplug.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/memblock.h>
++#include <linux/mm.h>
++#include <linux/sched/hotplug.h>
+ #include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/smp.h>
+ #include <linux/timekeeping.h>
+@@ -33,6 +39,7 @@
+ #include <asm/wasm.h>
+ 
+ static DECLARE_COMPLETION(cpu_running);
++static unsigned int kw_smp_initial_cpus = 1;
+ 
+ /*
+  * The other CPUs come up after boot, by default: a CPU's host thread takes
+@@ -75,6 +82,8 @@ static void kw_smp_bringup_fn(struct work_struct *work)
+ 	int ret;
+ 
+ 	for_each_present_cpu(cpu) {
++		if (cpu >= kw_smp_initial_cpus)
++			break;
+ 		if (cpu_online(cpu))
+ 			continue;
+ 		ret = cpu_device_up(get_cpu_device(cpu));
+@@ -140,9 +149,11 @@ void kw_smp_bringup_sync(void)
+ 
+ void __init kw_smp_init_cpus(void)
+ {
+-	int n = min_t(int, wasm_cpu_count(), nr_cpu_ids), cpu;
++	int init_n = min_t(int, max(wasm_cpu_count(), 1), nr_cpu_ids);
++	int max_n = min_t(int, max(wasm_cpu_max_count(), init_n), nr_cpu_ids);
++	int cpu;
+ 
+-	for (cpu = 1; cpu < n; cpu++) {
++	for (cpu = 1; cpu < max_n; cpu++) {
+ 		/* kwemu's state (KW_CPU_SIZE, 9 MiB) for each further CPU. */
+ 		kw_cpus[cpu] = memblock_alloc_raw(KW_CPU_SIZE, SMP_CACHE_BYTES);
+ 		if (!kw_cpus[cpu]) {
+@@ -152,10 +163,15 @@ void __init kw_smp_init_cpus(void)
+ 		set_cpu_possible(cpu, true);
+ 		set_cpu_present(cpu, true);
+ 	}
++	kw_smp_initial_cpus = min_t(unsigned int, init_n, cpu);
+ 	/* Unless maxcpus= said otherwise. */
+-	if (kw_smp_defer && cpu > 1 && setup_max_cpus == NR_CPUS) {
+-		setup_max_cpus = 1;
+-		kw_smp_pending = true;
++	if (setup_max_cpus == NR_CPUS) {
++		if (kw_smp_defer && kw_smp_initial_cpus > 1) {
++			setup_max_cpus = 1;
++			kw_smp_pending = true;
++		} else {
++			setup_max_cpus = kw_smp_initial_cpus;
++		}
+ 	}
+ }
+ 
+@@ -171,6 +187,9 @@ int __cpu_up(unsigned int cpu, struct task_struct *tidle)
+ {
+ 	int ret;
+ 
++	reinit_completion(&cpu_running);
++	WRITE_ONCE(*kw_irq_word_of(cpu), 0);
++	kw_stack_drops_reset_cpu(cpu);
+ 	tidle->thread_info.cpu = cpu;
+ 	ret = wasm_cpu_start(cpu, tidle);
+ 	if (ret) {
+@@ -186,6 +205,158 @@ int __cpu_up(unsigned int cpu, struct task_struct *tidle)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_HOTPLUG_CPU
++/*
++ * Evacuate held user tasks off @cpu right after CPUHP_AP_ACTIVE clears
++ * cpu_active(@cpu): set TIF_KW_MOVE + TIF_NOTIFY_SIGNAL so sleeping tasks
++ * exit to user mode, drop their Wasm stack on @cpu via sched_stay_release(),
++ * and migrate onto an active CPU before @cpu's worker thread is terminated.
++ */
++static int kw_cpuhp_evacuate_cpu(unsigned int cpu)
++{
++	unsigned long deadline = jiffies + 2 * HZ;
++	struct task_struct *g, *t;
++	unsigned int remaining;
++
++	for (;;) {
++		remaining = 0;
++		rcu_read_lock();
++		for_each_process_thread(g, t) {
++			if ((t->flags & (PF_KTHREAD | PF_USER_WORKER)) ||
++			    READ_ONCE(t->__state) == TASK_DEAD ||
++			    t->exit_state || task_cpu(t) != cpu)
++				continue;
++			set_tsk_thread_flag(t, TIF_KW_MOVE);
++			set_tsk_thread_flag(t, TIF_NOTIFY_SIGNAL);
++			wake_up_state(t, TASK_INTERRUPTIBLE);
++			kick_process(t);
++			remaining++;
++		}
++		rcu_read_unlock();
++
++		if (!remaining)
++			return 0;
++		if (time_after(jiffies, deadline)) {
++			pr_warn("smp: CPU%u still has %u user task(s); refusing offline\n",
++				cpu, remaining);
++			return -EBUSY;
++		}
++		msleep(1);
++	}
++}
++
++int __cpu_disable(void)
++{
++	unsigned int cpu = smp_processor_id();
++
++	if (cpu == 0)
++		return -EBUSY;
++
++	kw_timer_stop_cpu();
++	set_cpu_online(cpu, false);
++	return 0;
++}
++
++void __noreturn arch_cpu_idle_dead(void)
++{
++	idle_task_exit();
++	kw_stack_drain();
++	cpuhp_ap_report_dead();
++	wasm_cpu_dead();
++}
++
++void arch_cpuhp_cleanup_dead_cpu(unsigned int cpu)
++{
++	struct task_struct *g, *t;
++
++	clear_tasks_mm_cpumask(cpu);
++
++	/*
++	 * Any parked per-CPU kthread whose old Wasm stack lived on @cpu's
++	 * worker thread must start on a fresh stack when @cpu comes back
++	 * online in a brand-new worker instance.
++	 */
++	rcu_read_lock();
++	for_each_process_thread(g, t) {
++		if (t->thread.stack_cpu != cpu)
++			continue;
++		if (t->thread.restart_fn || t->thread.movable) {
++			set_tsk_thread_flag(t, TIF_NEVER_RUN);
++		} else if (READ_ONCE(t->__state) != TASK_DEAD && !t->exit_state) {
++			pr_warn("smp: task %s[%d] kept stack on dead CPU%u without restart_fn\n",
++				t->comm, task_pid_nr(t), cpu);
++		}
++	}
++	rcu_read_unlock();
++
++	kw_stack_drops_reset_cpu(cpu);
++	WRITE_ONCE(*kw_irq_word_of(cpu), 0);
++	wasm_cpu_stop(cpu);
++}
++
++static void kw_cpuhp_work_fn(struct work_struct *work)
++{
++	int target, present, cpu, err = 0;
++
++	kw_smp_bringup_sync();
++	present = num_present_cpus();
++	target = wasm_cpu_target();
++	if (target < 1 || target > present) {
++		wasm_cpu_hotplug_done(num_online_cpus(), -EINVAL);
++		return;
++	}
++
++	for (cpu = 1; cpu < nr_cpu_ids && cpu < target; cpu++) {
++		if (!cpu_present(cpu) || cpu_online(cpu))
++			continue;
++		err = cpu_device_up(get_cpu_device(cpu));
++		if (err) {
++			pr_warn("smp: hotplug up CPU%d failed (%d)\n", cpu, err);
++			break;
++		}
++	}
++
++	if (!err) {
++		for (cpu = nr_cpu_ids - 1; cpu >= target; cpu--) {
++			if (!cpu_present(cpu) || !cpu_online(cpu))
++				continue;
++			err = cpu_device_down(get_cpu_device(cpu));
++			if (err) {
++				pr_warn("smp: hotplug down CPU%d failed (%d)\n",
++					cpu, err);
++				break;
++			}
++		}
++	}
++
++	wasm_cpu_hotplug_done(num_online_cpus(), err);
++}
++static DECLARE_WORK(kw_cpuhp_work, kw_cpuhp_work_fn);
++
++static irqreturn_t kw_cpuhp_irq(int irq, void *dev_id)
++{
++	queue_work_on(0, system_percpu_wq, &kw_cpuhp_work);
++	return IRQ_HANDLED;
++}
++
++static int __init kw_cpuhp_init(void)
++{
++	int err;
++
++	err = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
++					"wasm/evacuate:online",
++					NULL, kw_cpuhp_evacuate_cpu);
++	if (err < 0)
++		return err;
++
++	err = request_irq(WASM_IRQ_CPUHP, kw_cpuhp_irq, 0, "kwcpuhp", NULL);
++	if (err)
++		pr_warn("smp: cannot request WASM_IRQ_CPUHP (%d)\n", err);
++	return 0;
++}
++late_initcall(kw_cpuhp_init);
++#endif /* CONFIG_HOTPLUG_CPU */
++
+ static void kw_irq_word_set(u32 *word)
+ {
+ 	__asm__ volatile("local.get %0\n\t"
+diff --git a/arch/wasm/kernel/time.c b/arch/wasm/kernel/time.c
+--- a/arch/wasm/kernel/time.c
++++ b/arch/wasm/kernel/time.c
+@@ -94,6 +94,12 @@ void kw_timer_start_cpu(void)
+ 	enable_percpu_irq(WASM_IRQ_TIMER, IRQ_TYPE_NONE);
+ }
+ 
++void kw_timer_stop_cpu(void)
++{
++	WRITE_ONCE(wasm_timer_expiry, -1);
++	disable_percpu_irq(WASM_IRQ_TIMER);
++}
++
+ void __init time_init(void)
+ {
+ 	sched_clock_register(wasm_sched_clock_read, 64, NSEC_PER_SEC);
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2838,7 +2838,7 @@ bool sched_stay_release(int dest)
+ 	 * task back here (arch_stay_move()) before it returns to user mode.
+ 	 */
+ 	if (likely(dest < 0 && p->cpus_ptr == &p->cpus_mask &&
+-		   cpumask_test_cpu(cpu, &p->cpus_mask)))
++		   cpumask_test_cpu(cpu, &p->cpus_mask) && cpu_active(cpu)))
+ 		goto release;
+ 
+ 	/* As migrate_enable() and affine_move_task() would, under one lock. */
+@@ -2846,7 +2846,7 @@ bool sched_stay_release(int dest)
+ 	if (p->cpus_ptr != &p->cpus_mask)
+ 		do_set_cpus_allowed(p, &ac);
+ 	pending = p->migration_pending;
+-	if (cpumask_test_cpu(cpu, &p->cpus_mask)) {
++	if (cpumask_test_cpu(cpu, &p->cpus_mask) && cpu_active(cpu)) {
+ 		if ((p->migration_flags & MDF_PUSH) && !rq->push_busy) {
+ 			rq->push_busy = true;
+ 			push_task = get_task_struct(p);
+@@ -7559,6 +7559,12 @@ void __noreturn do_task_dead(void)
+ 	/* Tell freezer to ignore us: */
+ 	current->flags |= PF_NOFREEZE;
+ 
++	if (IS_ENABLED(CONFIG_ARCH_TASKS_STAY_ON_CPU) &&
++	    is_migration_disabled(current)) {
++		current->migration_disabled = 0;
++		this_rq()->nr_pinned--;
++	}
++
+ 	__schedule(SM_NONE);
+ 	BUG();
+ 
+@@ -8771,6 +8777,18 @@ static DEFINE_PER_CPU(struct cpu_stop_work, push_work);
+  * This is enabled below SCHED_AP_ACTIVE; when !cpu_active(), but only
+  * effective when the hotplug motion is down.
+  */
++static inline bool rq_hotplug_has_pinned_tasks(struct rq *rq,
++					       struct task_struct *waiter)
++{
++	unsigned int allowed = 0;
++
++	if (IS_ENABLED(CONFIG_ARCH_TASKS_STAY_ON_CPU) &&
++	    waiter && is_migration_disabled(waiter))
++		allowed = 1;
++
++	return rq->nr_pinned > allowed;
++}
++
+ static void balance_push(struct rq *rq)
+ 	__must_hold(__rq_lockp(rq))
+ {
+@@ -8808,8 +8826,10 @@ static void balance_push(struct rq *rq)
+ 		 * pinned and scheduled out tasks on the runqueue. They
+ 		 * need to leave the migrate disabled section first.
+ 		 */
+-		if (!rq->nr_running && !rq_has_pinned_tasks(rq) &&
+-		    rcuwait_active(&rq->hotplug_wait)) {
++		if (!rq->nr_running &&
++		    rcuwait_active(&rq->hotplug_wait) &&
++		    !rq_hotplug_has_pinned_tasks(rq,
++				rcu_access_pointer(rq->hotplug_wait.task))) {
+ 			raw_spin_rq_unlock(rq);
+ 			rcuwait_wake_up(&rq->hotplug_wait);
+ 			raw_spin_rq_lock(rq);
+@@ -8861,7 +8881,8 @@ static void balance_hotplug_wait(void)
+ 	struct rq *rq = this_rq();
+ 
+ 	rcuwait_wait_event(&rq->hotplug_wait,
+-			   rq->nr_running == 1 && !rq_has_pinned_tasks(rq),
++			   rq->nr_running == 1 &&
++			   !rq_hotplug_has_pinned_tasks(rq, current),
+ 			   TASK_UNINTERRUPTIBLE);
+ }
+ 
+@@ -9174,7 +9195,8 @@ int sched_cpu_dying(unsigned int cpu)
+ 
+ 	rq_lock_irqsave(rq, &rf);
+ 	update_rq_clock(rq);
+-	if (rq->nr_running != 1 || rq_has_pinned_tasks(rq)) {
++	if (rq->nr_running != 1 ||
++	    rq_hotplug_has_pinned_tasks(rq, current)) {
+ 		WARN(true, "Dying CPU not properly vacated!");
+ 		dump_rq_tasks(rq, KERN_WARNING);
+ 	}
+diff --git a/kernel/smpboot.c b/kernel/smpboot.c
+--- a/kernel/smpboot.c
++++ b/kernel/smpboot.c
+@@ -127,7 +127,9 @@ static int smpboot_thread_fn(void *data)
+ 				ht->park(td->cpu);
+ 				td->status = HP_THREAD_PARKED;
+ 			}
++			arch_kthread_restart_point(smpboot_thread_fn, data);
+ 			kthread_parkme();
++			arch_kthread_restart_cancel();
+ 			/* We might have been woken for stop */
+ 			continue;
+ 		}
+@@ -155,7 +157,9 @@ static int smpboot_thread_fn(void *data)
+ 
+ 		if (!ht->thread_should_run(td->cpu)) {
+ 			preempt_enable_no_resched();
++			arch_kthread_restart_point(smpboot_thread_fn, data);
+ 			schedule();
++			arch_kthread_restart_cancel();
+ 		} else {
+ 			__set_current_state(TASK_RUNNING);
+ 			preempt_enable();

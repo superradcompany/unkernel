@@ -8,6 +8,7 @@
 // `new URL(..., import.meta.url)` stays in the entry module itself (a shared
 // chunk lives in dist/_chunks/, which would resolve next to the chunk).
 
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -49,9 +50,11 @@ export function nodeDistroSpec(src: string | URL): DiskSpec {
 	return { kind: "http", url, readOnly: true };
 }
 
-export function nodePlatform(bundledKernel: URL): Platform {
+export function nodePlatform(bundledKernel: URL, bundledKernel64?: URL): Platform {
+	const m64Path = bundledKernel64 ? fileURLToPath(bundledKernel64) : undefined;
 	return {
 		defaultKernel: () => bundledKernel,
+		defaultKernel64: bundledKernel64 && m64Path ? () => (existsSync(m64Path) ? bundledKernel64 : undefined) : undefined,
 		readFile: nodeReadFile(fileURLToPath(bundledKernel)),
 		spawnWorker: spawnNodeWorker,
 		spawnCpu: spawnNodeCpu,

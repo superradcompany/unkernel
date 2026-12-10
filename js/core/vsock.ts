@@ -47,6 +47,7 @@ export const VSOCK_GUEST_CID = 3;
 export const VSOCK_HEADER_SIZE = 44;
 
 export const VSOCK_TYPE_STREAM = 1;
+export const VSOCK_TYPE_DGRAM = 3;
 export const VSOCK_OP_REQUEST = 1;
 export const VSOCK_OP_RESPONSE = 2;
 export const VSOCK_OP_RST = 3;
@@ -384,7 +385,41 @@ export interface Vsock {
 	 * Returns the unsubscribe function.
 	 */
 	onKnock?(port: number, onKnock: () => void): () => void;
+	/**
+	 * Bind a connectionless AF_VSOCK SOCK_DGRAM socket on host port `port`
+	 * (pass 0 to allocate an ephemeral host port). Datagrams from the guest
+	 * go to `onDatagram` if given, else wait for `recv()` / async iteration.
+	 */
+	bindDgram?(port: number, onDatagram?: (dgram: VsockDatagram) => void): VsockDgramSocket;
+	/**
+	 * Send a single connectionless AF_VSOCK SOCK_DGRAM packet to guest port
+	 * `dstPort` from `srcPort` (or an ephemeral host port if omitted).
+	 */
+	sendDgram?(dstPort: number, data: Uint8Array | string, srcPort?: number): void;
 	readonly stats: VsockStats;
+}
+
+/** One received AF_VSOCK SOCK_DGRAM packet from the guest. */
+export interface VsockDatagram {
+	/** Sender CID (typically VSOCK_GUEST_CID = 3). */
+	readonly srcCid: number;
+	/** Sender port on the guest. */
+	readonly srcPort: number;
+	/** Host destination port this datagram arrived on. */
+	readonly dstPort: number;
+	/** Datagram payload bytes. */
+	readonly data: Uint8Array;
+}
+
+/** A bound host-side AF_VSOCK SOCK_DGRAM socket. */
+export interface VsockDgramSocket extends AsyncIterable<VsockDatagram> {
+	readonly port: number;
+	/** Send a datagram from this bound host port to guest port `dstPort`. */
+	send(dstPort: number, data: Uint8Array | string): void;
+	/** Receive the next datagram, or null once closed / kernel exited. */
+	recv(): Promise<VsockDatagram | null>;
+	/** Unbind this port and wake any pending recv() with null. */
+	close(): void;
 }
 
 export interface VsockListener extends AsyncIterable<VsockConnection> {
@@ -868,6 +903,66 @@ class Listener implements VsockListener {
 	}
 }
 
+const DGRAM_MAX_QUEUE = 256;
+
+class DgramSocket implements VsockDgramSocket {
+	readonly port: number;
+	#host: VsockHost;
+	#queue: VsockDatagram[] = [];
+	#waiters: Array<(d: VsockDatagram | null) => void> = [];
+	#handler: ((dgram: VsockDatagram) => void) | undefined;
+	closed = false;
+
+	constructor(host: VsockHost, port: number, handler?: (dgram: VsockDatagram) => void) {
+		this.#host = host;
+		this.port = port;
+		this.#handler = handler;
+	}
+
+	send(dstPort: number, data: Uint8Array | string): void {
+		if (this.closed) throw new VsockError("EPIPE", `vsock dgram socket on port ${this.port} is closed`);
+		this.#host.sendDgram(dstPort, data, this.port);
+	}
+
+	deliver(dgram: VsockDatagram): void {
+		if (this.closed) return;
+		if (this.#handler) {
+			const h = this.#handler;
+			queueMicrotask(() => {
+				try { h(dgram); } catch (e) { this.#host.log(`[vsock] dgram handler on port ${this.port} threw: ${errorText(e)}`); }
+			});
+			return;
+		}
+		const w = this.#waiters.shift();
+		if (w) w(dgram);
+		else if (this.#queue.length < DGRAM_MAX_QUEUE) this.#queue.push(dgram);
+	}
+
+	recv(): Promise<VsockDatagram | null> {
+		const d = this.#queue.shift();
+		if (d) return Promise.resolve(d);
+		if (this.closed) return Promise.resolve(null);
+		return new Promise((r) => this.#waiters.push(r));
+	}
+
+	async *[Symbol.asyncIterator](): AsyncIterator<VsockDatagram> {
+		for (;;) {
+			const d = await this.recv();
+			if (!d) return;
+			yield d;
+		}
+	}
+
+	close(): void {
+		if (this.closed) return;
+		this.closed = true;
+		this.#host.unbindDgram(this);
+		this.#queue = [];
+		for (const w of this.#waiters) w(null);
+		this.#waiters = [];
+	}
+}
+
 /**
  * The host's end of the vsock protocol (CID 2): see the top of this file.
  * Give it the guest's packets with receive(); it sends through `send`.
@@ -884,8 +979,10 @@ export class VsockHost implements Vsock {
 	#send: (pkt: Uint8Array) => void;
 	#conns = new Map<string, Connection>();
 	#listeners = new Map<number, Listener>();
+	#dgrams = new Map<number, DgramSocket>();
 	#knocks = new Map<number, Set<() => void>>();
 	#nextPort = FIRST_HOST_PORT;
+	#encoder: TextEncoder | undefined;
 	#down: string | undefined;
 
 	constructor(opts: VsockHostOptions) {
@@ -916,6 +1013,53 @@ export class VsockHost implements Vsock {
 	/** @internal */
 	unlisten(l: Listener): void {
 		if (this.#listeners.get(l.port) === l) this.#listeners.delete(l.port);
+	}
+
+	/** @internal */
+	unbindDgram(s: DgramSocket): void {
+		if (this.#dgrams.get(s.port) === s) this.#dgrams.delete(s.port);
+	}
+
+	#allocPort(): number {
+		let local = this.#nextPort;
+		while (this.#listeners.has(local) || this.#dgrams.has(local)) {
+			local = local >= 0xfffffffe ? FIRST_HOST_PORT : local + 1;
+		}
+		this.#nextPort = local >= 0xfffffffe ? FIRST_HOST_PORT : local + 1;
+		return local;
+	}
+
+	bindDgram(port: number, onDatagram?: (dgram: VsockDatagram) => void): VsockDgramSocket {
+		this.#check(port);
+		if (this.#down) throw new VsockError("ECONNABORTED", this.#down);
+		const boundPort = port === 0 ? this.#allocPort() : port;
+		if (this.#dgrams.has(boundPort)) throw new VsockError("EADDRINUSE", `vsock dgram port ${boundPort} is already bound`);
+		const sock = new DgramSocket(this, boundPort, onDatagram);
+		this.#dgrams.set(boundPort, sock);
+		return sock;
+	}
+
+	sendDgram(dstPort: number, data: Uint8Array | string, srcPort?: number): void {
+		this.#check(dstPort);
+		if (this.#down) throw new VsockError("ECONNABORTED", this.#down);
+		const fromPort = srcPort ?? this.#allocPort();
+		this.#check(fromPort);
+		const payload = typeof data === "string" ? (this.#encoder ??= new TextEncoder()).encode(data) : data;
+		if (payload.length > this.maxPayload) {
+			throw new VsockError("EMSGSIZE", `vsock dgram payload ${payload.length} exceeds max payload ${this.maxPayload}`);
+		}
+		this.stats.bytesOut += payload.length;
+		this.sendPacket(encodeVsockPacket({
+			srcCid: VSOCK_HOST_CID,
+			dstCid: this.guestCid,
+			srcPort: fromPort,
+			dstPort,
+			type: VSOCK_TYPE_DGRAM,
+			op: VSOCK_OP_RW,
+			flags: 0,
+			bufAlloc: 0,
+			fwdCnt: 0,
+		}, payload));
 	}
 
 	#check(port: number): void {
@@ -1006,6 +1150,23 @@ export class VsockHost implements Vsock {
 			this.stats.violations++;
 			return;
 		}
+		if (h.type === VSOCK_TYPE_DGRAM) {
+			if (h.op !== VSOCK_OP_RW) {
+				this.stats.violations++;
+				return;
+			}
+			this.stats.bytesIn += h.len;
+			const sock = this.#dgrams.get(h.dstPort);
+			if (sock) {
+				sock.deliver({
+					srcCid: h.srcCid,
+					srcPort: h.srcPort,
+					dstPort: h.dstPort,
+					data: pkt.slice(VSOCK_HEADER_SIZE, VSOCK_HEADER_SIZE + h.len),
+				});
+			}
+			return;
+		}
 		if (h.type !== VSOCK_TYPE_STREAM) {
 			this.stats.violations++;
 			this.#refuse(h);
@@ -1049,5 +1210,6 @@ export class VsockHost implements Vsock {
 		this.#conns.clear();
 		this.stats.open = 0;
 		for (const l of [...this.#listeners.values()]) l.close();
+		for (const d of [...this.#dgrams.values()]) d.close();
 	}
 }

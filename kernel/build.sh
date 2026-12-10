@@ -453,11 +453,12 @@ lower_kernel() {
 # tree) is left out with a warning (--smp-optional).
 smp_bundle_args() {
 	[ "${KW_SMP:-}" != 0 ] || return 0
-	if [ -f "$kout_smp/vmlinux32.wasm" ]; then
-		printf '%s\n' --smp "$kout_smp/vmlinux32.wasm" --smp-patch "$kout_smp/up.kwpatch"
+	local target="${1:-vmlinux32.wasm}" patch_file="${2:-up.kwpatch}"
+	if [ -f "$kout_smp/$target" ]; then
+		printf '%s\n' --smp "$kout_smp/$target" --smp-patch "$kout_smp/$patch_file"
 		[ "${KW_SMP:-}" = 1 ] || echo --smp-optional
 	elif [ "${KW_SMP:-}" = 1 ]; then
-		echo "bundle: no SMP kernel $kout_smp/vmlinux32.wasm (run '$0 smp'; KW_SMP=1)" >&2
+		echo "bundle: no SMP kernel $kout_smp/$target (run '$0 smp'; KW_SMP=1)" >&2
 		return 1
 	else
 		echo "bundle: no SMP kernel ($kout_smp; '$0 smp' builds it), so no SMP patch" >&2
@@ -486,11 +487,20 @@ bundle_base() {
 		echo "warning: no $tpl ('$0 datadisk' needs mke2fs); the bundle has no data disk template" >&2
 	fi
 	if [ "$name" = unkernel.wasm ]; then
-		args="$(smp_bundle_args)" || return 1
+		args="$(smp_bundle_args vmlinux32.wasm up.kwpatch)" || return 1
 		[ -z "$args" ] || mapfile -t smp <<< "$args"
 	fi
 	node "$root/kernel/tools/bundle.mjs" "$kout/vmlinux32.wasm" "$cpio" -o "$out/$name" \
 		--cmdline "console=hvc0 rdinit=/init" --no-gzip "${dd[@]}" "${smp[@]}"
+	# Also build the wasm64 (memory64) bundle alongside unkernel.wasm so Node/V8
+	# hosts can allocate > 4 GiB RAM with both UP and SMP kernels.
+	if [ "$name" = unkernel.wasm ] && [ -f "$kout/vmlinux" ]; then
+		local smp64=() args64=""
+		args64="$(smp_bundle_args vmlinux up-m64.kwpatch)" || return 1
+		[ -z "$args64" ] || mapfile -t smp64 <<< "$args64"
+		node "$root/kernel/tools/bundle.mjs" "$kout/vmlinux" "$cpio" -o "$out/unkernel-m64.wasm" \
+			--cmdline "console=hvc0 rdinit=/init" --no-gzip "${dd[@]}" "${smp64[@]}"
+	fi
 	# The page's dev server runs web/kernel/'s copy (web/scripts/kernel.ts).
 	if [ -n "$web" ] && [ "$name" = unkernel.wasm ]; then
 		mkdir -p "$root/web/kernel"

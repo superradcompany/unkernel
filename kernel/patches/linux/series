@@ -44,3 +44,5 @@ wasm-kwserial-serial-ports-of-the-JavaScript-host.patch
 wasm-kwbt-a-Bluetooth-HCI-transport-to-the-JavaScrip.patch
 wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
 wasm-add-kw_defconfig.patch
+wasm-kwvsock-support-AF_VSOCK-SOCK_DGRAM.patch
+wasm-smp-support-CONFIG_HOTPLUG_CPU-and-live-CPU-hot.patch

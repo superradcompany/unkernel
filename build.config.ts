@@ -53,6 +53,7 @@ import { pathToFileURL } from "node:url";
 import { defineBuildConfig } from "obuild/config";
 
 const WASM = process.env.UNKERNEL_BUNDLE || "vendor/build/bundle/unkernel.wasm";
+const WASM64 = process.env.UNKERNEL_BUNDLE_M64 || "vendor/build/bundle/unkernel-m64.wasm";
 const GL_DIR = process.env.UNKERNEL_GL || "vendor/build/gl-wasm";
 const GL_FILES = ["virgl.mjs", "virgl.wasm"];
 const VK_WASM = process.env.UNKERNEL_VK || "vendor/build/vk/kwvk-naga.wasm";
@@ -241,6 +242,9 @@ export default defineBuildConfig({
 		async end(ctx) {
 			const dist = path.join(ctx.pkgDir, "dist");
 			await copyFile(path.resolve(ctx.pkgDir, WASM), path.join(dist, "unkernel.wasm"));
+			if ((await stat(path.resolve(ctx.pkgDir, WASM64)).catch(() => null))?.isFile()) {
+				await copyFile(path.resolve(ctx.pkgDir, WASM64), path.join(dist, "unkernel-m64.wasm"));
+			}
 			for (const f of GL_FILES) await copyFile(path.resolve(ctx.pkgDir, GL_DIR, f), path.join(dist, f));
 			if ((await stat(path.resolve(ctx.pkgDir, VK_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, VK_WASM), path.join(dist, "kwvk-naga.wasm"));
 			else console.warn(`unkernel: ${VK_WASM} is missing (vk/naga): dist/ has no Vulkan translator, createKernel({ vk }) fails at the guest's first Vulkan instance`);

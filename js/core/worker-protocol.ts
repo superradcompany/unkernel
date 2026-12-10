@@ -56,6 +56,8 @@ export interface WorkerBootSpec {
 	aslr?: boolean;
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
+	/** Maximum hotpluggable CPUs (CreateKernelOptions.maxCpus). */
+	maxCpus?: number;
 	consoleSize?: { cols: number; rows: number };
 	/** Disk and network specs (devices.ts), built by the worker's registry. */
 	disks?: DiskSpec[];
@@ -235,7 +237,9 @@ export type ToWorker =
 	/** The owner's hold decision for snapshot `id` (after a successful commit): stop at the snapshot, or go on. */
 	| { t: "snapshot-release"; id: number; stop: boolean }
 	/** The profile so far (KernelHandle.profile()); answered by "profile-result" with the same id. */
-	| { t: "profile"; id: number };
+	| { t: "profile"; id: number }
+	/** Live CPU hotplug (KernelHandle.setCpus()); answered by "set-cpus-result" with the same id. */
+	| { t: "set-cpus"; id: number; cpus: number; timeout?: number };
 
 /** Worker -> owner. Output, log and progress keep their order relative to "started" and "exit". */
 export type FromWorker =
@@ -339,6 +343,8 @@ export type FromWorker =
 	| { t: "snapshot-result"; id: number; ok: false; error: string; commitFailed?: boolean; timedOut?: boolean }
 	/** The answer to "profile" (undefined: no profile option, or the kernel had none). */
 	| { t: "profile-result"; id: number; report?: ProfileReport }
+	| { t: "set-cpus-result"; id: number; ok: true; cpus: number }
+	| { t: "set-cpus-result"; id: number; ok: false; error: string }
 	/** Sent after every save in flight has settled, so the worker can be ended at once; with the profile option, its last report. */
 	| { t: "exit"; result: WorkerExit; stats: InstanceStats; disks: DiskState[]; profile?: ProfileReport };
 

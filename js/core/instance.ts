@@ -206,6 +206,11 @@ export interface CreateKernelOptions {
 	 */
 	cpus?: number;
 	/**
+	 * Maximum hotpluggable CPUs (1..MAX_CPUS, default = cpus). Values > 1 boot the
+	 * SMP kernel so `setCpus()` can scale online vCPUs up or down live.
+	 */
+	maxCpus?: number;
+	/**
 	 * A display: the guest gets /dev/fb0 (kwfb, XRGB8888; straight ARGB8888
 	 * when booted with kwfb.alpha=1), and frame() / display read what it
 	 * draws. true = 640x480; or a size; or a function
@@ -516,8 +521,10 @@ export interface InstanceStats extends KernelStats {
 
 /** What the entry points supply. */
 export interface Platform {
-	/** The bundled kernel. */
+	/** The bundled 32-bit-memory kernel. */
 	defaultKernel(): KernelSource;
+	/** Optional bundled wasm64 (memory64) kernel for > 4 GiB RAM or explicit `memory64: true`. */
+	defaultKernel64?: () => KernelSource | undefined;
 	readFile?: (src: URL | string) => Promise<Uint8Array> | undefined;
 	defaultMemoryMiB?: () => number;
 	defaultMemoryFallbackMiB?: number[];
@@ -570,6 +577,8 @@ export interface KernelHandle {
 	stop(res?: { code?: number; reason?: string }): Promise<ExitResult>;
 	/** Save the machine; resume it with createKernel({ restore }) (see KernelInstance.snapshot()). */
 	snapshot(opts?: SnapshotOptions): Promise<KernelSnapshot>;
+	/** Live CPU hotplug: bring online guest CPUs up or down within 1..maxCpus. */
+	setCpus(cpus: number, opts?: { timeout?: number }): Promise<number>;
 	/** Counters (in a worker: the latest snapshot, at most about 500 ms old while running). */
 	stats(): InstanceStats;
 	/** With the profile option: the samples so far (after the exit: all of them), else undefined. In a worker, a round trip. */
@@ -1170,6 +1179,11 @@ export class KernelInstance implements KernelHandle {
 		return this.kernel.memory64;
 	}
 
+	/** Live CPU hotplug: bring online guest CPUs up or down within 1..maxCpus. */
+	setCpus(cpus: number, opts?: { timeout?: number }): Promise<number> {
+		return this.kernel.setCpus(cpus, opts);
+	}
+
 	/**
 	 * The display's host side, if the display option was set: its mode and
 	 * the address of the pixels while a guest program has /dev/fb0 open.
@@ -1285,10 +1299,13 @@ export async function bootLocalKernel(
 	const loadOpts = { signal, readFile: platform.readFile, onProgress: progress };
 
 	const t0 = performance.now();
-	const kernelSource = opts.kernel ?? platform.defaultKernel();
+	const wantMemory64 = opts.memory64 === true
+		|| (opts.restore ? opts.restore.memory64 : (opts.memoryMiB ?? 0) >= 4096);
+	const kernelSource = opts.kernel ?? (wantMemory64 ? platform.defaultKernel64?.() : undefined) ?? platform.defaultKernel();
+	const wantSmp = Math.max(opts.cpus ?? 1, opts.maxCpus ?? 1) > 1;
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
 	const [module, initrdBytes] = await Promise.all([
-		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1, fetch: kernelFetchOf(opts) }),
+		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: wantSmp, fetch: kernelFetchOf(opts) }),
 		opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
 	]);
 	const compileMs = kernelSource instanceof WebAssembly.Module ? 0 : performance.now() - t0;
@@ -1363,6 +1380,7 @@ export async function bootLocalKernel(
 			memory64: opts.memory64,
 			jit: opts.jit,
 			cpus: opts.cpus,
+			maxCpus: opts.maxCpus,
 			spawnCpu: platform.spawnCpu,
 			whyNoCpus: platform.whyNoCpus,
 			consoleRing: opts.consoleRing,

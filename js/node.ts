@@ -41,7 +41,15 @@ export { directBackend } from "./node/net.ts";
  */
 export const bundledKernelUrl: URL = new URL("./unkernel.wasm", import.meta.url);
 
-const platform = nodePlatform(bundledKernelUrl);
+/**
+ * The bundled wasm64 (memory64) kernel: unlowered vmlinux with the base
+ * initramfs, its command line, the data disk template, and the wasm64 SMP
+ * patch in custom sections. Automatically selected when `memory64: true` or
+ * `memoryMiB >= 4096` (when present next to this module).
+ */
+export const bundledKernel64Url: URL = new URL("./unkernel-m64.wasm", import.meta.url);
+
+const platform = nodePlatform(bundledKernelUrl, bundledKernel64Url);
 
 /**
  * Compile a kernel from any KernelSource, as createKernel() does: file

@@ -82,8 +82,10 @@ export interface CpuInit {
 	module: WebAssembly.Module;
 	/** The kernel's shared memory. */
 	memory: WebAssembly.Memory;
-	/** How many CPUs the kernel was offered (wasm_cpu_count). */
+	/** How many CPUs the kernel was offered initially (wasm_cpu_count). */
 	cpus: number;
+	/** Maximum possible CPUs for live CPU hotplug (wasm_cpu_max_count). */
+	maxCpus?: number;
 	/** Address of __wasm_init_memory_flag: it must read 2 (the data is initialised) before the start function runs. */
 	initFlag: number;
 	/**
@@ -129,6 +131,8 @@ export interface CpuHooks {
 /** Messages from a CPU to CPU 0's host. */
 export type CpuMessage =
 	| { t: "running" }
+	/** Secondary CPU completed offline hotplug and parked cleanly (arch_cpu_idle_dead). */
+	| { t: "offline" }
 	/** Console output taken out of a full ring ("post"), with its batch number (ConsoleOrder). */
 	| { t: "out"; seq: number; bytes: Uint8Array }
 	| { t: "err"; bytes: Uint8Array }
@@ -330,7 +334,22 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 	const unkernel: Record<string, unknown> = {
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
 		wasm_cpu_count: (): number => init.cpus,
+		wasm_cpu_max_count: (): number => init.maxCpus ?? init.cpus,
 		wasm_cpu_start: (): number => -38, // ENOSYS: only CPU 0 starts CPUs
+		wasm_cpu_resume: (): number => -38, // ENOSYS: only CPU 0 resumes CPUs
+		wasm_cpu_stop: (): void => {},
+		wasm_cpu_target: (): number => init.cpus,
+		wasm_cpu_hotplug_done: (): void => {},
+		// (JSPI) Secondary CPU finished arch_cpu_idle_dead(): unwind local stacks,
+		// tell CPU 0 it is offline (without raising IPI_STOP), and park until terminated.
+		wasm_cpu_dead: new WebAssembly.Suspending(() => {
+			if (!exited) {
+				exited = true;
+				for (const task of [...resumers.keys()]) dropStack(resumers, task);
+				port.post({ t: "offline" });
+			}
+			return never();
+		}),
 		...jit.imports(),
 		// kwblk on this CPU: reads of F_ANY_CPU disks, served here; anything
 		// else goes back to the kernel, which hands it to CPU 0.

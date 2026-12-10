@@ -460,6 +460,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				jit: spec.jit,
 				aslr: spec.aslr,
 				cpus: spec.cpus,
+				maxCpus: spec.maxCpus,
 				consoleRing: spec.console,
 				flushOutput: flush,
 				consoleSize: spec.consoleSize,
@@ -689,6 +690,18 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			const { id } = msg;
 			if (!instance) post({ t: "profile-result", id });
 			else void instance.profile().then((report) => post({ t: "profile-result", id, report }));
+			break;
+		}
+		case "set-cpus": {
+			const { id } = msg;
+			if (!instance) {
+				post({ t: "set-cpus-result", id, ok: false, error: "cpu hotplug: the kernel is not running" });
+			} else {
+				void instance.setCpus(msg.cpus, { timeout: msg.timeout }).then(
+					(cpus) => post({ t: "set-cpus-result", id, ok: true, cpus }),
+					(e) => post({ t: "set-cpus-result", id, ok: false, error: (e as Error)?.message ?? String(e) }),
+				);
+			}
 			break;
 		}
 		case "stop":
