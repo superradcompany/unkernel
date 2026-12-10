@@ -205,6 +205,7 @@ export class WorkerKernel implements KernelHandle {
 	distro: DistroInfo | undefined = undefined;
 	/** Memory actually allocated, in MiB. */
 	memoryMiB = 0;
+	maxMemoryMiB = 0;
 	memory64 = false;
 	/** Settles when the kernel exits (see KernelInstance.exited), or 255 "fatal" if the worker dies. */
 	readonly exited: Promise<ExitResult>;
@@ -280,6 +281,8 @@ export class WorkerKernel implements KernelHandle {
 	#profile: ProfileReport | undefined;
 	#cpuResizes = new Map<number, { resolve: (cpus: number) => void; reject: (e: Error) => void }>();
 	#nextCpuResize = 1;
+	#memResizes = new Map<number, { resolve: (mib: number) => void; reject: (e: Error) => void }>();
+	#nextMemResize = 1;
 	/**
 	 * Snapshots asked of the worker, by id. With a commit: the snapshot the
 	 * worker holds the kernel for ("snapshot-held"), the commit's signal, and
@@ -440,6 +443,7 @@ export class WorkerKernel implements KernelHandle {
 			this.cmdline = m.cmdline;
 			this.distro = m.distro;
 			this.memoryMiB = m.memoryMiB;
+			this.maxMemoryMiB = m.maxMemoryMiB ?? m.memoryMiB;
 			this.memory64 = m.memory64;
 			this.#setStats(m.stats);
 			this.#disks = m.disks;
@@ -619,6 +623,18 @@ export class WorkerKernel implements KernelHandle {
 			else w.reject(new Error(m.error));
 			break;
 		}
+		case "set-memory-result": {
+			const w = this.#memResizes.get(m.id);
+			this.#memResizes.delete(m.id);
+			if (!w) break;
+			if (m.ok) {
+				this.memoryMiB = m.memoryMiB;
+				w.resolve(m.memoryMiB);
+			} else {
+				w.reject(new Error(m.error));
+			}
+			break;
+		}
 		case "exit":
 			this.#setStats(m.stats);
 			this.#disks = m.disks;
@@ -741,6 +757,10 @@ export class WorkerKernel implements KernelHandle {
 			w.reject(w.held ? new SnapshotCommitError(`snapshot: not committed (${why})`) : new Error(`snapshot: ${why}`));
 		}
 		this.#snapshots.clear();
+		for (const w of this.#cpuResizes.values()) w.reject(new Error(`cpu hotplug: the kernel worker has ended (${res.reason})`));
+		this.#cpuResizes.clear();
+		for (const w of this.#memResizes.values()) w.reject(new Error(`memory resize: the kernel worker has ended (${res.reason})`));
+		this.#memResizes.clear();
 		this.#endpoint.terminate();
 		this.#resolveExit(res);
 	}
@@ -797,6 +817,16 @@ export class WorkerKernel implements KernelHandle {
 		return new Promise((resolve, reject) => {
 			this.#cpuResizes.set(id, { resolve, reject });
 			this.#endpoint.post({ t: "set-cpus", id, cpus, timeout: opts?.timeout });
+		});
+	}
+
+	/** Live memory resize: grow or shrink guest RAM within 1..maxMemoryMiB. */
+	setMemory(memoryMiB: number, opts?: { timeout?: number }): Promise<number> {
+		if (this.#result) return Promise.reject(new Error(`memory resize: the kernel has ended (${this.#result.reason})`));
+		const id = this.#nextMemResize++;
+		return new Promise((resolve, reject) => {
+			this.#memResizes.set(id, { resolve, reject });
+			this.#endpoint.post({ t: "set-memory", id, memoryMiB, timeout: opts?.timeout });
 		});
 	}
 
@@ -1263,7 +1293,7 @@ export class WorkerKernel implements KernelHandle {
 export async function createKernelInWorker(platform: Platform, opts: CreateKernelOptions & { compileInWorker?: boolean; shared?: boolean; transferRestore?: boolean }, progress: (p: BootProgress) => void, gpu?: GpuRenderer, mounts: ReturnType<typeof parseMounts> = [], cameraStore?: CameraFrameStore): Promise<WorkerKernel> {
 	const { signal } = opts;
 	const wantMemory64 = opts.memory64 === true
-		|| (opts.restore ? opts.restore.memory64 : (opts.memoryMiB ?? 0) >= 4096);
+		|| (opts.restore ? opts.restore.memory64 : Math.max(opts.memoryMiB ?? 0, opts.maxMemoryMiB ?? 0) >= 4096);
 	const src = opts.kernel ?? (wantMemory64 ? platform.defaultKernel64?.() : undefined) ?? platform.defaultKernel();
 	const wantSmp = Math.max(opts.cpus ?? 1, opts.maxCpus ?? 1) > 1;
 	const compileHere = !opts.compileInWorker && !(src instanceof WebAssembly.Module);
@@ -1339,6 +1369,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			...(typeof kernel === "string" ? { kernelFetch: kernelFetchOf(opts) } : {}),
 			cmdline: opts.cmdline,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
+			maxMemoryMiB: opts.maxMemoryMiB,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
 			zram: opts.zram,

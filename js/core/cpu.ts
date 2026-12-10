@@ -340,6 +340,8 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		wasm_cpu_stop: (): void => {},
 		wasm_cpu_target: (): number => init.cpus,
 		wasm_cpu_hotplug_done: (): void => {},
+		wasm_memory_target_mib: (): number => 0,
+		wasm_memory_resize_done: (): void => {},
 		// (JSPI) Secondary CPU finished arch_cpu_idle_dead(): unwind local stacks,
 		// tell CPU 0 it is offline (without raising IPI_STOP), and park until terminated.
 		wasm_cpu_dead: new WebAssembly.Suspending(() => {

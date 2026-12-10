@@ -46,3 +46,4 @@ wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
 wasm-add-kw_defconfig.patch
 wasm-kwvsock-support-AF_VSOCK-SOCK_DGRAM.patch
 wasm-smp-support-CONFIG_HOTPLUG_CPU-and-live-CPU-hot.patch
+wasm-mm-add-kwballoon-live-memory-growth-and-shrink.patch

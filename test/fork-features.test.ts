@@ -109,6 +109,73 @@ describe("superradcompany/unkernel fork features", () => {
 		}
 	});
 
+	it("supports live memory growth and shrink via kwballoon (32-bit and memory64 > 4 GiB)", { timeout: 90_000 }, async () => {
+		// 1. 32-bit SMP: boot at 256 MiB with 1024 MiB ceiling, grow to 768 MiB, shrink to 384 MiB
+		const vm = await createKernel({
+			kernel: bundle32,
+			cpus: 2,
+			memoryMiB: 256,
+			maxMemoryMiB: 1024,
+		});
+		try {
+			const memTotalKiB = async () => {
+				const r = await vm.exec("sh", ["-c", "awk '/MemTotal:/ {print $2}' /proc/meminfo"]);
+				assert.equal(r.exitCode, 0, r.stderr);
+				return Number(r.stdout.trim());
+			};
+
+			assert.equal(vm.memoryMiB, 256);
+			assert.equal(vm.maxMemoryMiB, 1024);
+			const bootKb = await memTotalKiB();
+			assert.ok(bootKb > 180_000 && bootKb < 265_000, `expected boot MemTotal ~256 MiB, got ${bootKb} KiB`);
+
+			// Grow live: 256 -> 768 MiB
+			const grown = await vm.setMemory!(768);
+			assert.equal(grown, 768);
+			assert.equal(vm.memoryMiB, 768);
+			const grownKb = await memTotalKiB();
+			assert.ok(grownKb > 700_000 && grownKb < 790_000, `expected grown MemTotal ~768 MiB, got ${grownKb} KiB`);
+
+			// Verify guest can actually allocate & touch > 400 MiB of newly grown RAM
+			const allocRes = await vm.exec("sh", ["-c", "mkdir -p /mnt/mem && mount -t tmpfs -o size=500M tmpfs /mnt/mem && dd if=/dev/zero of=/mnt/mem/big bs=1M count=400 2>/dev/null && umount /mnt/mem && echo ok"]);
+			assert.equal(allocRes.exitCode, 0, allocRes.stderr);
+			assert.equal(allocRes.stdout.trim(), "ok");
+
+			// Shrink live: 768 -> 384 MiB
+			const shrunk = await vm.setMemory!(384);
+			assert.equal(shrunk, 384);
+			assert.equal(vm.memoryMiB, 384);
+			const shrunkKb = await memTotalKiB();
+			assert.ok(shrunkKb > 310_000 && shrunkKb < 400_000, `expected shrunk MemTotal ~384 MiB, got ${shrunkKb} KiB`);
+		} finally {
+			await vm.stop();
+		}
+
+		// 2. memory64: boot at 512 MiB with 5120 MiB (5 GiB) ceiling, grow live past 4 GiB to 4608 MiB!
+		const vm64 = await createKernel({
+			kernel: bundle64,
+			cpus: 1,
+			memoryMiB: 512,
+			maxMemoryMiB: 5120,
+		});
+		try {
+			assert.equal(vm64.memory64, true);
+			assert.equal(vm64.memoryMiB, 512);
+			assert.equal(vm64.maxMemoryMiB, 5120);
+			const r0 = await vm64.exec("sh", ["-c", "awk '/MemTotal:/ {print $2}' /proc/meminfo"]);
+			const kb0 = Number(r0.stdout.trim());
+			assert.ok(kb0 > 350_000 && kb0 < 530_000, `expected 512 MiB boot on 5 GiB ceiling, got ${kb0} KiB`);
+
+			const grown64 = await vm64.setMemory!(4608);
+			assert.equal(grown64, 4608);
+			const r1 = await vm64.exec("sh", ["-c", "awk '/MemTotal:/ {print $2}' /proc/meminfo"]);
+			const kb1 = Number(r1.stdout.trim());
+			assert.ok(kb1 > 4_400_000, `expected > 4.2 GiB after live grow, got ${kb1} KiB`);
+		} finally {
+			await vm64.stop();
+		}
+	});
+
 	it("supports AF_VSOCK SOCK_DGRAM guest <-> host and loopback", { timeout: 60_000 }, async () => {
 		assert.ok(existsSync(dgramBin), `missing ${dgramBin}`);
 		const memfs = new MemoryFs({

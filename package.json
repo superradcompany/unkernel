@@ -1,6 +1,6 @@
 {
   "name": "unkernel",
-  "version": "0.3.0-superrad.1",
+  "version": "0.3.0-superrad.2",
   "description": "Linux on WebAssembly: boot Alpine, Debian or your own aarch64 Linux userland in Node or the browser",
   "license": "MIT AND GPL-2.0-only",
   "author": "Pooya Parsa <pooya@pi0.io>",

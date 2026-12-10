@@ -453,6 +453,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				initrd: spec.initrd,
 				cmdline: spec.cmdline,
 				memoryMiB: spec.memoryMiB,
+				maxMemoryMiB: spec.maxMemoryMiB,
 				memoryFallbackMiB: spec.memoryFallbackMiB,
 				memory64: spec.memory64,
 				zram: spec.zram,
@@ -534,7 +535,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		// The owner keeps its own output stream; drain this one so it holds nothing.
 		void vm.output.pipeTo(new WritableStream()).catch(() => {});
 		const stats = (): InstanceStats => (spec.compileMs === undefined ? vm.stats() : { ...vm.stats(), compileMs: spec.compileMs });
-		post({ t: "started", cmdline: vm.cmdline, memoryMiB: vm.memoryMiB, memory64: vm.memory64, stats: stats(), disks: disks(), skipped: vm.skippedDisks, distro: vm.distro });
+		post({ t: "started", cmdline: vm.cmdline, memoryMiB: vm.memoryMiB, maxMemoryMiB: vm.maxMemoryMiB, memory64: vm.memory64, stats: stats(), disks: disks(), skipped: vm.skippedDisks, distro: vm.distro });
 		const timer = setInterval(() => {
 			post({ t: "stats", stats: stats(), disks: disks() });
 			vm.usbWorker?.postState();
@@ -700,6 +701,18 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				void instance.setCpus(msg.cpus, { timeout: msg.timeout }).then(
 					(cpus) => post({ t: "set-cpus-result", id, ok: true, cpus }),
 					(e) => post({ t: "set-cpus-result", id, ok: false, error: (e as Error)?.message ?? String(e) }),
+				);
+			}
+			break;
+		}
+		case "set-memory": {
+			const { id } = msg;
+			if (!instance) {
+				post({ t: "set-memory-result", id, ok: false, error: "memory resize: the kernel is not running" });
+			} else {
+				void instance.setMemory(msg.memoryMiB, { timeout: msg.timeout }).then(
+					(memoryMiB) => post({ t: "set-memory-result", id, ok: true, memoryMiB }),
+					(e) => post({ t: "set-memory-result", id, ok: false, error: (e as Error)?.message ?? String(e) }),
 				);
 			}
 			break;

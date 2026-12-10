@@ -103,8 +103,10 @@ export interface CreateKernelOptions {
 	 * no initramfs; else "console=hvc0 rdinit=/init".
 	 */
 	cmdline?: string;
-	/** Kernel memory (fixed for the run). Default 2048 on Node; on the web, autoMemoryMiB(). */
+	/** Kernel memory (effective boot size in MiB). Default 2048 on Node; on the web, autoMemoryMiB(). */
 	memoryMiB?: number;
+	/** Maximum hotpluggable guest memory ceiling in MiB (default = memoryMiB). Values >= 4096 auto-select memory64. */
+	maxMemoryMiB?: number;
 	/** Smaller sizes to try in order if memoryMiB cannot be allocated. Default none on Node; DEFAULT_MEMORY_FALLBACK_MIB on the web. */
 	memoryFallbackMiB?: number[];
 	/**
@@ -579,12 +581,15 @@ export interface KernelHandle {
 	snapshot(opts?: SnapshotOptions): Promise<KernelSnapshot>;
 	/** Live CPU hotplug: bring online guest CPUs up or down within 1..maxCpus. */
 	setCpus(cpus: number, opts?: { timeout?: number }): Promise<number>;
+	/** Live memory resize: grow or shrink guest RAM within 1..maxMemoryMiB. */
+	setMemory?(memoryMiB: number, opts?: { timeout?: number }): Promise<number>;
 	/** Counters (in a worker: the latest snapshot, at most about 500 ms old while running). */
 	stats(): InstanceStats;
 	/** With the profile option: the samples so far (after the exit: all of them), else undefined. In a worker, a round trip. */
 	profile(): Promise<ProfileReport | undefined>;
 	/** Memory actually allocated, in MiB. */
 	readonly memoryMiB: number;
+	readonly maxMemoryMiB?: number;
 	readonly memory64: boolean;
 	/** With the display option: the mode while a program has /dev/fb0 open, else null. */
 	readonly display: { readonly mode: DisplayMode | null } | undefined;
@@ -1170,9 +1175,14 @@ export class KernelInstance implements KernelHandle {
 		return c.enabled ? { get format() { return c.format; } } : undefined;
 	}
 
-	/** Memory actually allocated, in MiB. */
+	/** Effective guest memory in MiB (updated by setMemory()). */
 	get memoryMiB(): number {
-		return this.kernel.memory.buffer.byteLength / 1048576;
+		return this.kernel.memoryMiB || this.kernel.memory.buffer.byteLength / 1048576;
+	}
+
+	/** Boot-time Wasm linear memory ceiling in MiB. */
+	get maxMemoryMiB(): number {
+		return this.kernel.maxMemoryMiB || this.kernel.memory.buffer.byteLength / 1048576;
 	}
 
 	get memory64(): boolean {
@@ -1182,6 +1192,11 @@ export class KernelInstance implements KernelHandle {
 	/** Live CPU hotplug: bring online guest CPUs up or down within 1..maxCpus. */
 	setCpus(cpus: number, opts?: { timeout?: number }): Promise<number> {
 		return this.kernel.setCpus(cpus, opts);
+	}
+
+	/** Live memory resize: grow or shrink guest RAM within 1..maxMemoryMiB. */
+	setMemory(memoryMiB: number, opts?: { timeout?: number }): Promise<number> {
+		return this.kernel.setMemory(memoryMiB, opts);
 	}
 
 	/**
@@ -1300,7 +1315,7 @@ export async function bootLocalKernel(
 
 	const t0 = performance.now();
 	const wantMemory64 = opts.memory64 === true
-		|| (opts.restore ? opts.restore.memory64 : (opts.memoryMiB ?? 0) >= 4096);
+		|| (opts.restore ? opts.restore.memory64 : Math.max(opts.memoryMiB ?? 0, opts.maxMemoryMiB ?? 0) >= 4096);
 	const kernelSource = opts.kernel ?? (wantMemory64 ? platform.defaultKernel64?.() : undefined) ?? platform.defaultKernel();
 	const wantSmp = Math.max(opts.cpus ?? 1, opts.maxCpus ?? 1) > 1;
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
@@ -1376,6 +1391,7 @@ export async function bootLocalKernel(
 		kernel = new Kernel({
 			module, initrd, cmdline, disks, net,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
+			maxMemoryMiB: opts.maxMemoryMiB,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
 			jit: opts.jit,

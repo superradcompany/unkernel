@@ -46,6 +46,7 @@ export interface WorkerBootSpec {
 	initrd: WorkerSource | null | undefined;
 	cmdline?: string;
 	memoryMiB: number;
+	maxMemoryMiB?: number;
 	memoryFallbackMiB?: number[];
 	memory64?: boolean;
 	/** CreateKernelOptions.zram and zswap. */
@@ -239,7 +240,9 @@ export type ToWorker =
 	/** The profile so far (KernelHandle.profile()); answered by "profile-result" with the same id. */
 	| { t: "profile"; id: number }
 	/** Live CPU hotplug (KernelHandle.setCpus()); answered by "set-cpus-result" with the same id. */
-	| { t: "set-cpus"; id: number; cpus: number; timeout?: number };
+	| { t: "set-cpus"; id: number; cpus: number; timeout?: number }
+	/** Live memory resize (KernelHandle.setMemory()); answered by "set-memory-result" with the same id. */
+	| { t: "set-memory"; id: number; memoryMiB: number; timeout?: number };
 
 /** Worker -> owner. Output, log and progress keep their order relative to "started" and "exit". */
 export type FromWorker =
@@ -248,7 +251,7 @@ export type FromWorker =
 	| { t: "output"; bytes: Uint8Array }
 	| { t: "log"; msg: string }
 	| { t: "progress"; p: BootProgress }
-	| { t: "started"; cmdline: string; memoryMiB: number; memory64: boolean; stats: InstanceStats; disks: DiskState[]; skipped: SkippedDisk[]; distro?: DistroInfo }
+	| { t: "started"; cmdline: string; memoryMiB: number; maxMemoryMiB?: number; memory64: boolean; stats: InstanceStats; disks: DiskState[]; skipped: SkippedDisk[]; distro?: DistroInfo }
 	| { t: "boot-error"; stage: string; message: string }
 	| { t: "stats"; stats: InstanceStats; disks: DiskState[] }
 	| { t: "synced"; id: number; ok: boolean }
@@ -345,6 +348,8 @@ export type FromWorker =
 	| { t: "profile-result"; id: number; report?: ProfileReport }
 	| { t: "set-cpus-result"; id: number; ok: true; cpus: number }
 	| { t: "set-cpus-result"; id: number; ok: false; error: string }
+	| { t: "set-memory-result"; id: number; ok: true; memoryMiB: number }
+	| { t: "set-memory-result"; id: number; ok: false; error: string }
 	/** Sent after every save in flight has settled, so the worker can be ended at once; with the profile option, its last report. */
 	| { t: "exit"; result: WorkerExit; stats: InstanceStats; disks: DiskState[]; profile?: ProfileReport };
 
