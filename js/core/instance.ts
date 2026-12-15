@@ -583,6 +583,8 @@ export interface KernelHandle {
 	setCpus(cpus: number, opts?: { timeout?: number }): Promise<number>;
 	/** Live memory resize: grow or shrink guest RAM within 1..maxMemoryMiB. */
 	setMemory?(memoryMiB: number, opts?: { timeout?: number }): Promise<number>;
+	/** Notify guest kwblk that disk `dev` changed capacity on the host and return the new byte size. */
+	resizeDisk?(dev: number, opts?: { timeout?: number }): Promise<number>;
 	/** Counters (in a worker: the latest snapshot, at most about 500 ms old while running). */
 	stats(): InstanceStats;
 	/** With the profile option: the samples so far (after the exit: all of them), else undefined. In a worker, a round trip. */
@@ -1197,6 +1199,11 @@ export class KernelInstance implements KernelHandle {
 	/** Live memory resize: grow or shrink guest RAM within 1..maxMemoryMiB. */
 	setMemory(memoryMiB: number, opts?: { timeout?: number }): Promise<number> {
 		return this.kernel.setMemory(memoryMiB, opts);
+	}
+
+	/** Notify guest kwblk that disk `dev` changed capacity on the host and return the new byte size. */
+	resizeDisk(dev: number, opts?: { timeout?: number }): Promise<number> {
+		return this.kernel.resizeDisk(dev, opts);
 	}
 
 	/**

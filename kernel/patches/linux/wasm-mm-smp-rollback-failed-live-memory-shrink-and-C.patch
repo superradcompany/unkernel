@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel <unkernel@superradcompany.com>
+Date: Tue, 15 Dec 2026 08:12:00 -0500
+Subject: [PATCH] wasm: mm, smp: roll back failed live memory shrink and CPU hotplug atomically
+
+Live memory shrink via kwballoon previously retained partially inflated
+pages on -ENOMEM and dropped __GFP_NORETRY for order-0 allocations, which
+could invoke the OOM killer under tmpfs pressure and leave guest RAM out
+of sync with host state.
+
+Enforce minimum available-memory headroom (si_mem_available()), keep
+__GFP_NORETRY so balloon inflation never triggers the OOM killer, fail fast
+when the requested shrink would breach the minimum live-RAM floor,
+atomically deflate any pages taken during a failed live shrink, and notify
+the host via a dedicated wasm_memory_ready() callback once kw_balloon_init()
+finishes boot sizing and registers WASM_IRQ_MEM. Also roll back partial CPU
+hotplug changes in kw_cpuhp_work_fn() on error.
+---
+ arch/wasm/include/asm/wasm.h |  4 ++++
+ arch/wasm/kernel/smp.c       | 16 ++++++++++++++--
+ arch/wasm/mm/balloon.c       | 51 ++++++++++++++++++++++++++++++++++----------------
+ 3 files changed, 53 insertions(+), 18 deletions(-)
+
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+index 2f1b73e4c..9b04a78f1 100644
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -158,6 +158,10 @@ int wasm_memory_target_mib(void)
+ void wasm_memory_resize_done(int current_mib, int err)
+ 	__unkernel_import(wasm_memory_resize_done);
+ 
++/* Notify host that boot-time kwballoon sizing and IRQ registration finished. */
++void wasm_memory_ready(int current_mib)
++	__unkernel_import(wasm_memory_ready);
++
+ /* Mark pages currently held by kwballoon in kwpark's free-page bitmap (balloon.c). */
+ unsigned long kw_balloon_mark_free(unsigned long *free_map, unsigned long free_bits);
+ 
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+index 899c92c79..408a39606 100644
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -296,13 +296,14 @@ void arch_cpuhp_cleanup_dead_cpu(unsigned int cpu)
+ 
+ static void kw_cpuhp_work_fn(struct work_struct *work)
+ {
+-	int target, present, cpu, err = 0;
++	int target, present, prev_online, cpu, err = 0;
+ 
+ 	kw_smp_bringup_sync();
+ 	present = num_present_cpus();
++	prev_online = num_online_cpus();
+ 	target = wasm_cpu_target();
+ 	if (target < 1 || target > present) {
+-		wasm_cpu_hotplug_done(num_online_cpus(), -EINVAL);
++		wasm_cpu_hotplug_done(prev_online, -EINVAL);
+ 		return;
+ 	}
+ 
+@@ -329,6 +330,17 @@ static void kw_cpuhp_work_fn(struct work_struct *work)
+ 		}
+ 	}
+ 
++	if (err) {
++		for (cpu = 1; cpu < nr_cpu_ids && cpu < prev_online; cpu++) {
++			if (cpu_present(cpu) && !cpu_online(cpu))
++				cpu_device_up(get_cpu_device(cpu));
++		}
++		for (cpu = nr_cpu_ids - 1; cpu >= prev_online; cpu--) {
++			if (cpu_present(cpu) && cpu_online(cpu))
++				cpu_device_down(get_cpu_device(cpu));
++		}
++	}
++
+ 	wasm_cpu_hotplug_done(num_online_cpus(), err);
+ }
+ static DECLARE_WORK(kw_cpuhp_work, kw_cpuhp_work_fn);
+diff --git a/arch/wasm/mm/balloon.c b/arch/wasm/mm/balloon.c
+index e278bc485..5977f1194 100644
+--- a/arch/wasm/mm/balloon.c
++++ b/arch/wasm/mm/balloon.c
+@@ -35,6 +35,7 @@
+ #define KW_BALLOON_PAGES_PER_MIB	(1UL << (20 - PAGE_SHIFT))
+ #define KW_BALLOON_MAX_ORDER		min_t(unsigned int, 8U, MAX_PAGE_ORDER)
+ #define KW_BALLOON_MIN_LIVE_PAGES	(32UL * KW_BALLOON_PAGES_PER_MIB)
++#define KW_BALLOON_MIN_AVAIL_PAGES	(16UL * KW_BALLOON_PAGES_PER_MIB)
+ 
+ static DEFINE_MUTEX(kw_balloon_mutex);
+ static DEFINE_SPINLOCK(kw_balloon_list_lock);
+@@ -55,15 +56,34 @@ static int kw_balloon_inflate_pages(unsigned long count, bool allow_reclaim)
+ {
+ 	unsigned long done = 0;
+ 
++	/*
++	 * Fail fast before taking any pages when the requested live shrink
++	 * would drop totalram below the minimum floor.
++	 */
++	if (allow_reclaim && totalram_pages() <= KW_BALLOON_MIN_LIVE_PAGES + count)
++		return -ENOMEM;
++
+ 	while (done < count) {
+ 		unsigned long rem = count - done;
++		unsigned long live = totalram_pages();
++		unsigned long headroom;
+ 		unsigned int order = KW_BALLOON_MAX_ORDER;
+ 		struct page *page = NULL;
+ 		gfp_t gfp;
+ 		unsigned long flags;
+ 
+-		if (totalram_pages() <= KW_BALLOON_MIN_LIVE_PAGES)
++		if (live <= KW_BALLOON_MIN_LIVE_PAGES)
+ 			return -ENOMEM;
++		headroom = live - KW_BALLOON_MIN_LIVE_PAGES;
++		if (allow_reclaim) {
++			long avail = si_mem_available();
++
++			if (avail <= (long)KW_BALLOON_MIN_AVAIL_PAGES)
++				return -ENOMEM;
++			headroom = min(headroom,
++				       (unsigned long)avail - KW_BALLOON_MIN_AVAIL_PAGES);
++		}
++		rem = min(rem, headroom);
+ 
+ 		while (order > 0 && (1UL << order) > rem)
+ 			order--;
+@@ -71,14 +91,13 @@ static int kw_balloon_inflate_pages(unsigned long count, bool allow_reclaim)
+ 		/*
+ 		 * Never pass __GFP_ZERO: held pages are unused and should not
+ 		 * fault untouched Wasm linear memory into host physical RSS.
++		 * Always keep __GFP_NORETRY so balloon inflation reclaims clean
++		 * cache when needed without ever invoking the OOM killer.
+ 		 */
+ 		gfp = GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC | __GFP_NOWARN |
+ 		      __GFP_NORETRY;
+ 
+ 		while (!page) {
+-			if (order == 0 && allow_reclaim)
+-				gfp = GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC |
+-				      __GFP_NOWARN | __GFP_RETRY_MAYFAIL;
+ 			page = alloc_pages(gfp, order);
+ 			if (page)
+ 				break;
+@@ -89,17 +108,7 @@ static int kw_balloon_inflate_pages(unsigned long count, bool allow_reclaim)
+ 
+ 		if (totalram_pages() <= KW_BALLOON_MIN_LIVE_PAGES + (1UL << order)) {
+ 			__free_pages(page, order);
+-			if (order == 0)
+-				return -ENOMEM;
+-			/* Try smaller order so we don't dip below floor. */
+-			page = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC |
+-					   __GFP_NOWARN | __GFP_NORETRY, 0);
+-			if (!page || totalram_pages() <= KW_BALLOON_MIN_LIVE_PAGES) {
+-				if (page)
+-					__free_pages(page, 0);
+-				return -ENOMEM;
+-			}
+-			order = 0;
++			return -ENOMEM;
+ 		}
+ 
+ 		set_page_private(page, order);
+@@ -186,8 +195,17 @@ static int kw_balloon_apply_target(unsigned long target_mib, bool allow_reclaim)
+ 	if (want_held_pages < kw_balloon_held_pages) {
+ 		kw_balloon_deflate_pages(kw_balloon_held_pages - want_held_pages);
+ 	} else if (want_held_pages > kw_balloon_held_pages) {
+-		err = kw_balloon_inflate_pages(want_held_pages - kw_balloon_held_pages,
++		unsigned long prev_held = kw_balloon_held_pages;
++
++		err = kw_balloon_inflate_pages(want_held_pages - prev_held,
+ 					       allow_reclaim);
++		/*
++		 * Live shrink must be atomic: if we could not reach the target
++		 * without breaching memory headroom, release every page taken
++		 * during this attempt so guest RAM and host state stay aligned.
++		 */
++		if (err && allow_reclaim && kw_balloon_held_pages > prev_held)
++			kw_balloon_deflate_pages(kw_balloon_held_pages - prev_held);
+ 	}
+ 	mutex_unlock(&kw_balloon_mutex);
+ 
+@@ -258,5 +276,6 @@ static int __init kw_balloon_init(void)
+ 	err = request_irq(WASM_IRQ_MEM, kw_mem_irq, 0, "kwballoon", NULL);
+ 	if (err)
+ 		pr_warn("kwballoon: cannot request WASM_IRQ_MEM (%d)\n", err);
++	wasm_memory_ready((int)kw_balloon_current_mib());
+ 	return 0;
+ }

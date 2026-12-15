@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel <unkernel@superradcompany.com>
+Date: Mon, 14 Dec 2026 23:37:40 +0000
+Subject: [PATCH] wasm: enable IPv6 in kw_defconfig
+
+Enable built-in IPv6 networking, policy routing, and nftables/ip6tables support in kw_defconfig for parity with hardware microVMs.
+---
+ arch/wasm/configs/kw_defconfig | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
+--- a/arch/wasm/configs/kw_defconfig
++++ b/arch/wasm/configs/kw_defconfig
+@@ -104,7 +104,21 @@ CONFIG_KWVSOCK=y
+ # core with LE and BR/EDR, no RFCOMM, BNEP, HIDP or vendor drivers
+ CONFIG_BT=y
+ CONFIG_BT_KWBT=y
+-# CONFIG_IPV6 is not set
++CONFIG_IPV6=y
++CONFIG_IPV6_MULTIPLE_TABLES=y
++CONFIG_NF_TABLES_IPV6=y
++CONFIG_NETFILTER_XTABLES_LEGACY=y
++CONFIG_IP_NF_IPTABLES=y
++CONFIG_IP_NF_IPTABLES_LEGACY=y
++CONFIG_IP_NF_FILTER=y
++CONFIG_IP_NF_NAT=y
++CONFIG_IP_NF_MANGLE=y
++CONFIG_IP6_NF_IPTABLES=y
++CONFIG_IP6_NF_IPTABLES_LEGACY=y
++CONFIG_IP6_NF_FILTER=y
++CONFIG_IP6_NF_NAT=y
++CONFIG_IP6_NF_MANGLE=y
++CONFIG_IP6_NF_TARGET_REJECT=y
+ # CONFIG_WIRELESS is not set
+ # CONFIG_ETHTOOL_NETLINK is not set
+ CONFIG_DEVTMPFS=y

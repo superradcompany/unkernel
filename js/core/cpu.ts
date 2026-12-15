@@ -342,6 +342,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		wasm_cpu_hotplug_done: (): void => {},
 		wasm_memory_target_mib: (): number => 0,
 		wasm_memory_resize_done: (): void => {},
+		wasm_memory_ready: (): void => {},
 		// (JSPI) Secondary CPU finished arch_cpu_idle_dead(): unwind local stacks,
 		// tell CPU 0 it is offline (without raising IPI_STOP), and park until terminated.
 		wasm_cpu_dead: new WebAssembly.Suspending(() => {
@@ -356,6 +357,8 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		// kwblk on this CPU: reads of F_ANY_CPU disks, served here; anything
 		// else goes back to the kernel, which hands it to CPU 0.
 		wasm_driver_block_submit: (req: bigint): number => blocks.submit(dv(), u8(), req, (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` })),
+		wasm_driver_block_poll_resize: (): number => 0,
+		wasm_driver_block_resize_done: (): void => {},
 		// A task started on a fresh stack on another CPU: its old one here never runs again.
 		wasm_stack_drop(task: bigint): void {
 			dropStack(resumers, task);

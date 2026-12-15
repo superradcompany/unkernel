@@ -242,7 +242,9 @@ export type ToWorker =
 	/** Live CPU hotplug (KernelHandle.setCpus()); answered by "set-cpus-result" with the same id. */
 	| { t: "set-cpus"; id: number; cpus: number; timeout?: number }
 	/** Live memory resize (KernelHandle.setMemory()); answered by "set-memory-result" with the same id. */
-	| { t: "set-memory"; id: number; memoryMiB: number; timeout?: number };
+	| { t: "set-memory"; id: number; memoryMiB: number; timeout?: number }
+	/** Live block capacity change notification (KernelHandle.resizeDisk()); answered by "resize-disk-result". */
+	| { t: "resize-disk"; id: number; dev: number; timeout?: number };
 
 /** Worker -> owner. Output, log and progress keep their order relative to "started" and "exit". */
 export type FromWorker =
@@ -253,7 +255,8 @@ export type FromWorker =
 	| { t: "progress"; p: BootProgress }
 	| { t: "started"; cmdline: string; memoryMiB: number; maxMemoryMiB?: number; memory64: boolean; stats: InstanceStats; disks: DiskState[]; skipped: SkippedDisk[]; distro?: DistroInfo }
 	| { t: "boot-error"; stage: string; message: string }
-	| { t: "stats"; stats: InstanceStats; disks: DiskState[] }
+	| { t: "stats"; stats: InstanceStats; disks: DiskState[]; memoryMiB?: number }
+	| { t: "memory-state"; memoryMiB: number }
 	| { t: "synced"; id: number; ok: boolean }
 	/** A disk failed to save a flush (CowDisk onError). */
 	| { t: "disk-error"; index: number; error: { name: string; message: string; stack?: string } }
@@ -349,7 +352,9 @@ export type FromWorker =
 	| { t: "set-cpus-result"; id: number; ok: true; cpus: number }
 	| { t: "set-cpus-result"; id: number; ok: false; error: string }
 	| { t: "set-memory-result"; id: number; ok: true; memoryMiB: number }
-	| { t: "set-memory-result"; id: number; ok: false; error: string }
+	| { t: "set-memory-result"; id: number; ok: false; error: string; memoryMiB?: number }
+	| { t: "resize-disk-result"; id: number; ok: true; sizeBytes: number }
+	| { t: "resize-disk-result"; id: number; ok: false; error: string }
 	/** Sent after every save in flight has settled, so the worker can be ended at once; with the profile option, its last report. */
 	| { t: "exit"; result: WorkerExit; stats: InstanceStats; disks: DiskState[]; profile?: ProfileReport };
 

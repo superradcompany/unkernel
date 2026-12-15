@@ -502,6 +502,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		// aborted while the kernel instantiated still loads the snapshot (Kernel.boot()).
 		if (restore) restore.memory = new Uint8Array(0);
 		instance = vm;
+		vm.kernel.onMemoryChange = (memoryMiB) => post({ t: "memory-state", memoryMiB });
 		const shmDev = vm.kernel.shm;
 		if (spec.shm) {
 			// The API (ShmClient) is the owner's; announcements go there (posted from inside the import).
@@ -537,7 +538,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		const stats = (): InstanceStats => (spec.compileMs === undefined ? vm.stats() : { ...vm.stats(), compileMs: spec.compileMs });
 		post({ t: "started", cmdline: vm.cmdline, memoryMiB: vm.memoryMiB, maxMemoryMiB: vm.maxMemoryMiB, memory64: vm.memory64, stats: stats(), disks: disks(), skipped: vm.skippedDisks, distro: vm.distro });
 		const timer = setInterval(() => {
-			post({ t: "stats", stats: stats(), disks: disks() });
+			post({ t: "stats", stats: stats(), disks: disks(), memoryMiB: vm.memoryMiB });
 			vm.usbWorker?.postState();
 		}, spec.statsIntervalMs);
 		void vm.exited.then(async (res) => {
@@ -712,7 +713,19 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			} else {
 				void instance.setMemory(msg.memoryMiB, { timeout: msg.timeout }).then(
 					(memoryMiB) => post({ t: "set-memory-result", id, ok: true, memoryMiB }),
-					(e) => post({ t: "set-memory-result", id, ok: false, error: (e as Error)?.message ?? String(e) }),
+					(e) => post({ t: "set-memory-result", id, ok: false, error: (e as Error)?.message ?? String(e), memoryMiB: instance?.memoryMiB }),
+				);
+			}
+			break;
+		}
+		case "resize-disk": {
+			const { id } = msg;
+			if (!instance) {
+				post({ t: "resize-disk-result", id, ok: false, error: "block resize: the kernel is not running" });
+			} else {
+				void instance.resizeDisk(msg.dev, { timeout: msg.timeout }).then(
+					(sizeBytes) => post({ t: "resize-disk-result", id, ok: true, sizeBytes }),
+					(e) => post({ t: "resize-disk-result", id, ok: false, error: (e as Error)?.message ?? String(e) }),
 				);
 			}
 			break;

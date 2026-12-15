@@ -530,7 +530,7 @@ test("FileDisk.directRead: only a read-only image read through FileDisk's own re
 			return 0n;
 		};
 		const counters = new Float64Array(2), logs: string[] = [];
-		const blocks = new DirectBlocks([{ dev: 0, size: 4 * B, spec: { kind: "fd", fd: -1 } }], () => () => { throw new Error("EIO"); }, counters);
+		const blocks = new DirectBlocks([{ dev: 0, size: BigUint64Array.of(BigInt(4 * B)), spec: { kind: "fd", fd: -1 } }], () => () => { throw new Error("EIO"); }, counters);
 		const submit = (r: bigint) => blocks.submit(dv, u8, r, (m) => logs.push(m));
 		assert.equal(submit(req(1, 0, 0, B)), SUBMIT_DEFER, "a disk this CPU cannot read");
 		assert.equal(submit(req(0, 1, 0, B)), SUBMIT_DEFER, "a write");

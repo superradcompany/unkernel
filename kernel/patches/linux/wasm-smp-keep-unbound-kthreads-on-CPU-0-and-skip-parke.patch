@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel <unkernel@superradcompany.com>
+Date: Tue, 15 Dec 2026 07:30:00 -0500
+Subject: [PATCH] wasm: smp: keep unbound kthreads on CPU 0 and skip parked kthreads on snapshot
+
+Under CONFIG_ARCH_TASKS_STAY_ON_CPU + CONFIG_HOTPLUG_CPU, unbound kthreads
+that do not call kthread_bind/_mask stay pinned (migrate_disable()) to the
+CPU they first run on. Keep them on CPU 0 (which cannot be offlined) and
+give rescuer_thread() an idle restart point so secondary CPUs can always
+offline cleanly, including with kw.smp=boot.
+
+Also teach arch/wasm/kernel/park.c to skip TIF_NEVER_RUN off-rq kthreads
+and TASK_PARKED kthreads at an arch_kthread_restart_point() (and mark the
+latter TIF_NEVER_RUN on restore), so snapshots succeed when max_cpus >
+online_cpus or after hot-unplugging secondary CPUs.
+---
+ arch/wasm/kernel/park.c | 34 ++++++++++++++++++++++++++++++++--
+ kernel/kthread.c        | 13 +++++++++++++
+ kernel/workqueue.c      |  2 ++
+ 3 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
+index 8b5db0da9..0ac3e9c2c 100644
+--- a/arch/wasm/kernel/park.c
++++ b/arch/wasm/kernel/park.c
+@@ -426,6 +426,26 @@ static void kw_unpark_all(void)
+  * (other sleeps, such as kthread()'s wait for its first wakeup, may not be
+  * woken early). Returns how many are left and names the first.
+  */
++#ifdef CONFIG_HOTPLUG_CPU
++/*
++ * A per-CPU kthread parked for an offline CPU (smpboot_thread_fn()'s
++ * kthread_parkme(), or kthread_start()'s __kthread_parkme_restartable())
++ * sleeps in TASK_PARKED at an arch_kthread_restart_point(): nothing on its
++ * stack is needed, and kw_park_kick() cannot wake TASK_PARKED.
++ */
++static bool kw_park_is_parked_kthread(struct task_struct *t)
++{
++	return (t->flags & PF_KTHREAD) &&
++	       READ_ONCE(t->__state) == TASK_PARKED &&
++	       READ_ONCE(t->thread.restart_fn);
++}
++#else
++static bool kw_park_is_parked_kthread(struct task_struct *t)
++{
++	return false;
++}
++#endif
++
+ static int kw_park_kick(bool kthreads)
+ {
+ 	struct task_struct *g, *t;
+@@ -437,6 +457,14 @@ static int kw_park_kick(bool kthreads)
+ 		    !!(t->flags & PF_KTHREAD) != kthreads ||
+ 		    READ_ONCE(t->thread.park_state) != KW_PARK_NONE)
+ 			continue;
++		if (kthreads &&
++		    ((test_tsk_thread_flag(t, TIF_NEVER_RUN) &&
++#ifdef CONFIG_SMP
++		      !READ_ONCE(t->on_cpu) && READ_ONCE(t->__state) != TASK_WAKING &&
++#endif
++		      !READ_ONCE(t->on_rq)) ||
++		     kw_park_is_parked_kthread(t)))
++			continue;
+ 		if (kthreads)
+ 			wake_up_state(t, TASK_INTERRUPTIBLE | TASK_NOLOAD);
+ 		else
+@@ -656,7 +684,8 @@ static int kw_park_count(void)
+ 			goto out;
+ 		}
+ #endif
+-		if (test_tsk_thread_flag(t, TIF_NEVER_RUN))
++		if (test_tsk_thread_flag(t, TIF_NEVER_RUN) ||
++		    kw_park_is_parked_kthread(t))
+ 			continue;
+ 		if (READ_ONCE(t->thread.park_state) == KW_PARK_PARKED &&
+ 		    !READ_ONCE(t->on_rq)) {
+@@ -963,7 +992,8 @@ static void kw_park_mark_restored(void)
+ 
+ 	rcu_read_lock();
+ 	for_each_process_thread(g, t)
+-		if (READ_ONCE(t->thread.park_state) == KW_PARK_PARKED)
++		if (READ_ONCE(t->thread.park_state) == KW_PARK_PARKED ||
++		    kw_park_is_parked_kthread(t))
+ 			set_tsk_thread_flag(t, TIF_NEVER_RUN);
+ 	rcu_read_unlock();
+ }
+diff --git a/kernel/kthread.c b/kernel/kthread.c
+index 2fc38bea6..664d691da 100644
+--- a/kernel/kthread.c
++++ b/kernel/kthread.c
+@@ -356,6 +356,19 @@ static void kthread_fetch_affinity(struct kthread *kthread, struct cpumask *cpum
+ 
+ 	guard(rcu)();
+ 
++	/*
++	 * ARCH_TASKS_STAY_ON_CPU + HOTPLUG_CPU: kthreads without an explicit
++	 * CPU binding (kthread_bind/_mask) or preferred affinity stay pinned
++	 * to the CPU they first run on (migrate_disable()). Keep them on the
++	 * non-hotpluggable boot CPU (CPU 0) so secondary CPUs can always be
++	 * offlined cleanly, including when secondary CPUs boot early (kw.smp=boot).
++	 */
++	if (IS_ENABLED(CONFIG_ARCH_TASKS_STAY_ON_CPU) &&
++	    IS_ENABLED(CONFIG_HOTPLUG_CPU) && !kthread->preferred_affinity) {
++		cpumask_copy(cpumask, cpumask_of(0));
++		return;
++	}
++
+ 	if (kthread->preferred_affinity) {
+ 		pref = kthread->preferred_affinity;
+ 	} else {
+diff --git a/kernel/workqueue.c b/kernel/workqueue.c
+index 574b2ef85..1b1c95ead 100644
+--- a/kernel/workqueue.c
++++ b/kernel/workqueue.c
+@@ -3777,7 +3777,9 @@ static int rescuer_thread(void *__rescuer)
+ 
+ 	/* rescuers should never participate in concurrency management */
+ 	WARN_ON_ONCE(!(rescuer->flags & WORKER_NOT_RUNNING));
++	arch_kthread_restart_point(rescuer_thread, __rescuer);
+ 	schedule();
++	arch_kthread_restart_cancel();
+ 	goto repeat;
+ }
+ 

@@ -480,6 +480,12 @@ export class Kernel {
 	memResizeWaiter: { resolve: (mib: number) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null;
 	/** Serializes concurrent setMemory() calls. */
 	memResizeQueue: Promise<unknown> = Promise.resolve();
+	/** Whether kw_balloon_init() has completed boot sizing and armed WASM_IRQ_MEM. */
+	balloonReady = false;
+	/** Waiters queued in setMemory() until kw_balloon_init() signals wasm_memory_ready(). */
+	balloonReadyWaiters: { resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }[] = [];
+	/** Called whenever effective guest memoryMiB updates from kwballoon (boot init or live resize). */
+	onMemoryChange: ((memoryMiB: number) => void) | undefined;
 	/** Whether the compiled module imports wasm_cpu_resume (separates hotplug bring-up from snapshot resume). */
 	hasCpuResume = false;
 	/** Set when `cpus` is fewer than KernelConfig.cpus: how many were asked for, and why. */
@@ -546,6 +552,11 @@ export class Kernel {
 				clearTimeout(mw.timer);
 				mw.reject(new Error(`memory resize: the kernel ended (${res.reason})`));
 			}
+			for (const bw of this.balloonReadyWaiters.splice(0)) {
+				clearTimeout(bw.timer);
+				bw.reject(new Error(`memory resize: the kernel ended (${res.reason})`));
+			}
+			this.block?.failResizeWaiters(res.reason);
 			// A camera still streaming, or a capture still open: the source lets its device go (a page's
 			// camera or microphone light).
 			this.camera?.close();
@@ -835,13 +846,36 @@ export class Kernel {
 				throw new Error("memory resize: this kernel build does not support live memory ballooning");
 			}
 			const timeoutMs = opts.timeout ?? 30_000;
+			const deadline = Date.now() + timeoutMs;
+			if (!this.balloonReady) {
+				await new Promise<void>((resolve, reject) => {
+					if (this.result) {
+						reject(new Error(`memory resize: the kernel has ended (${this.result.reason})`));
+						return;
+					}
+					const waitMs = Math.max(1, deadline - Date.now());
+					const entry = {
+						resolve,
+						reject,
+						timer: setTimeout(() => {
+							const idx = this.balloonReadyWaiters.indexOf(entry);
+							if (idx >= 0) this.balloonReadyWaiters.splice(idx, 1);
+							reject(new Error(`memory resize: timed out after ${timeoutMs} ms waiting for balloon init`));
+						}, waitMs),
+					};
+					this.balloonReadyWaiters.push(entry);
+				});
+				const ended = this.result as ExitResult | undefined;
+				if (ended) throw new Error(`memory resize: the kernel has ended (${ended.reason})`);
+			}
+			const remainingMs = Math.max(1, deadline - Date.now());
 			return await new Promise<number>((resolve, reject) => {
 				const timer = setTimeout(() => {
 					if (this.memResizeWaiter?.timer === timer) {
 						this.memResizeWaiter = null;
 						reject(new Error(`memory resize: timed out after ${timeoutMs} ms waiting for ${targetMiB} MiB`));
 					}
-				}, timeoutMs);
+				}, remainingMs);
 				this.memResizeWaiter = { resolve, reject, timer };
 				this.memoryTargetMiB = targetMiB;
 				this.raiseIrq(IRQ_MEM);
@@ -852,9 +886,25 @@ export class Kernel {
 		return next;
 	}
 
+	/** wasm_memory_ready(currentMiB): kw_balloon_init() finished boot sizing and registered WASM_IRQ_MEM. */
+	onMemoryReady(currentMiB: number): void {
+		if (currentMiB >= 1) {
+			this.memoryMiB = currentMiB;
+			try { this.onMemoryChange?.(currentMiB); } catch {}
+		}
+		this.balloonReady = true;
+		for (const bw of this.balloonReadyWaiters.splice(0)) {
+			clearTimeout(bw.timer);
+			bw.resolve();
+		}
+	}
+
 	/** wasm_memory_resize_done(currentMiB, err): kernel finished processing a live memory resize request. */
 	onMemoryResizeDone(currentMiB: number, err: number): void {
-		if (currentMiB >= 1) this.memoryMiB = currentMiB;
+		if (currentMiB >= 1) {
+			this.memoryMiB = currentMiB;
+			try { this.onMemoryChange?.(currentMiB); } catch {}
+		}
 		const w = this.memResizeWaiter;
 		this.memResizeWaiter = null;
 		if (!w) return;
@@ -864,6 +914,12 @@ export class Kernel {
 		} else {
 			w.resolve(currentMiB);
 		}
+	}
+
+	/** Notify Linux kwblk that disk `dev` changed size on the host and await capacity refresh. */
+	resizeDisk(dev: number, opts?: { timeout?: number }): Promise<number> {
+		if (!this.block) return Promise.reject(new Error("block resize: kernel has not booted"));
+		return this.block.notifyResize(dev, opts);
 	}
 
 	/** Start CPU `cpu`'s thread (Platform.spawnCpu); undefined, logged, if the platform cannot. */
@@ -1291,7 +1347,7 @@ export class Kernel {
 		const input = new Uint8Array(pending.reduce((n, c) => n + c.length, 0));
 		pending.reduce((off, c) => (input.set(c, off), off + c.length), 0);
 		const snap: KernelSnapshot = {
-			version: 1, fingerprint: this.fingerprint, cpus: this.cpus, memory64: this.memory64,
+			version: 1, fingerprint: this.fingerprint, cpus: this.cpus, memoryMiB: this.memoryMiB, memory64: this.memory64,
 			...copy,
 			monotonicMs: this.wasi.monotonicMs(),
 			consoleSize: this.consoleSize, input, disks: sealed.map((s) => s.state),
@@ -1424,6 +1480,7 @@ export class Kernel {
 			wasm_cpu_target: (): number => k.cpuTarget,
 			wasm_memory_target_mib: (): number => k.memoryTargetMiB,
 			wasm_memory_resize_done: (currentMiB: number, err: number): void => k.onMemoryResizeDone(currentMiB, err),
+			wasm_memory_ready: (currentMiB: number): void => k.onMemoryReady(currentMiB),
 			wasm_cpu_start: (cpu: number, idle: bigint): number => k.startCpu(cpu, idle, false),
 			wasm_cpu_resume: (cpu: number, idle: bigint): number => k.startCpu(cpu, idle, true),
 			wasm_cpu_stop: (cpu: number): void => k.stopCpu(cpu),
@@ -1558,8 +1615,16 @@ export class Kernel {
 				?? (this.camera.enabled ? this.camera.restoreMismatch(restore.devices?.camera) : null);
 			if (why) throw new Error(`snapshot: ${why}`);
 		}
-		const initialMiB = restore ? restore.memory.byteLength / 1048576 : this.opts.memoryMiB ?? 2048;
-		const ceilingMiB = restore ? initialMiB : Math.max(initialMiB, this.opts.maxMemoryMiB ?? initialMiB);
+		const ceilingMiB = restore
+			? restore.memory.byteLength / 1048576
+			: Math.max(this.opts.memoryMiB ?? 2048, this.opts.maxMemoryMiB ?? this.opts.memoryMiB ?? 2048);
+		const initialMiB = restore
+			? (Number.isInteger(restore.memoryMiB) && restore.memoryMiB! > 0
+				? restore.memoryMiB!
+				: (Number.isInteger(this.opts.memoryMiB) && this.opts.memoryMiB! > 0
+					? this.opts.memoryMiB!
+					: ceilingMiB))
+			: (this.opts.memoryMiB ?? 2048);
 		const bundled = bundledBoot(module);
 		const initrd = restore ? null : this.opts.initrd === undefined ? bundled.initrd : this.opts.initrd;
 		const cmdline = this.opts.cmdline ?? bundled.cmdline ?? "";
@@ -1578,6 +1643,10 @@ export class Kernel {
 		this.maxMemoryMiB = Math.floor(this.memory.buffer.byteLength / 1048576);
 		this.memoryMiB = Math.min(Math.floor(initialMiB), this.maxMemoryMiB);
 		this.memoryTargetMiB = this.memoryMiB;
+		const hasMemoryReady = WebAssembly.Module.imports(module).some(
+			(i) => i.module === "unkernel" && i.name === "wasm_memory_ready",
+		);
+		this.balloonReady = !!restore || !hasMemoryReady;
 		// The kernel reads its command line (argv[1]) and initrd (/initrd in
 		// the preopened "/") through WASI (arch/wasm/kernel/wasi.c).
 		this.wasi = new WasiHost(this, {

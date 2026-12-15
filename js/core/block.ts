@@ -59,6 +59,8 @@ const OP_READ = 0, OP_WRITE = 1, OP_FLUSH = 2, OP_DISCARD = 3, OP_WRITE_ZEROES =
 export const F_RO = 1, F_FLUSH = 2, F_DISCARD = 4, F_WRITE_ZEROES = 8;
 /** Reads may be submitted on any CPU (BlockDevice.directRead; kwblk.c, KWBLK_F_ANY_CPU). */
 export const F_ANY_CPU = 16;
+/** Host implements both live resize imports. */
+const F_RESIZE = 32;
 /** A CPU other than 0 cannot serve the request here: kwblk hands it to CPU 0 (KWBLK_SUBMIT_DEFER). */
 export const SUBMIT_DEFER = 2;
 const EIO = 5, EROFS = 30, ENODEV = 19, EOPNOTSUPP = 95;
@@ -82,6 +84,8 @@ export type MaybePromise<T> = T | Promise<T>;
 export interface BlockDevice {
 	/** Size in bytes (a multiple of 512). */
 	size: number;
+	/** Refresh the capacity of an externally resized backing device. */
+	refreshSize?(): number;
 	/** F_FLUSH | F_DISCARD | F_WRITE_ZEROES | F_RO. */
 	flags?: number;
 	readOnly?: boolean;
@@ -163,7 +167,7 @@ export type DirectReadSpec = { kind: "fd"; fd: number };
 /** A disk another CPU's host may read itself (CpuInit.blocks). */
 export interface DirectDisk {
 	dev: number;
-	size: number;
+	size: BigUint64Array;
 	spec: DirectReadSpec;
 }
 
@@ -180,7 +184,7 @@ export const DIRECT_COUNTER_WORDS = 2;
  * (a SharedArrayBuffer that CPU 0's BlockHost sums).
  */
 export class DirectBlocks {
-	readers = new Map<number, { size: number; read: DirectReader }>();
+	readers = new Map<number, { size: BigUint64Array; read: DirectReader }>();
 	counters?: Float64Array;
 
 	constructor(disks: DirectDisk[] = [], open?: (spec: DirectReadSpec) => DirectReader | undefined, counters?: Float64Array) {
@@ -199,7 +203,7 @@ export class DirectBlocks {
 		if (!r || dv.getUint32(p + 4, true) !== OP_READ) return SUBMIT_DEFER;
 		const off = Number(dv.getBigUint64(p + 8, true)) * 512;
 		const bytes = Number(dv.getBigUint64(p + 16, true));
-		if (off + bytes > r.size) return -EIO;
+		if (off + bytes > Number(Atomics.load(r.size, 0))) return -EIO;
 		const nseg = dv.getUint32(p + 24, true);
 		const views: Uint8Array[] = [];
 		for (let i = 0; i < nseg; i++) {
@@ -254,6 +258,12 @@ export class BlockHost {
 	stats: BlockStats;
 	/** The other CPUs' direct-read counters (DirectBlocks), in the order they started. */
 	directCounters: Float64Array[] = [];
+	/** Shared across all existing and hotplugged CPU workers, including parked ones. */
+	directSizes = new Map<number, BigUint64Array>();
+	/** Bitmask of disk indices (0..MAX_DEVS-1) with a pending live capacity change. */
+	resizePendingMask = 0;
+	/** Pending resizeDisk() waiters keyed by disk index. */
+	resizeWaiters = new Map<number, Array<{ resolve: (bytes: number) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>>();
 
 	/**
 	 * @param kernel  the Kernel (needs dv(), u8(), irqAddr, wake(), log)
@@ -272,7 +282,14 @@ export class BlockHost {
 		const out: DirectDisk[] = [];
 		this.disks.forEach((d, dev) => {
 			const spec = d.directRead?.();
-			if (spec) out.push({ dev, size: d.size, spec });
+			if (!spec) return;
+			let size = this.directSizes.get(dev);
+			if (!size) {
+				size = new BigUint64Array(new SharedArrayBuffer(8));
+				Atomics.store(size, 0, BigInt(d.size));
+				this.directSizes.set(dev, size);
+			}
+			out.push({ dev, size, spec });
 		});
 		return out;
 	}
@@ -296,7 +313,7 @@ export class BlockHost {
 				if (!d) return -ENODEV;
 				const dv = h.k.dv();
 				const p = Number(info);
-				let flags = d.flags ?? 0;
+				let flags = (d.flags ?? 0) | F_RESIZE;
 				if (d.readOnly) flags |= F_RO;
 				if (d.directRead?.()) flags |= F_ANY_CPU;
 				dv.setBigUint64(p, BigInt(d.size), true);
@@ -306,7 +323,88 @@ export class BlockHost {
 			},
 			wasm_driver_block_submit: (req: bigint) => h.submit(req),
 			wasm_driver_block_reap: () => (h.done.length ? h.done.shift()! : 0n),
+			wasm_driver_block_poll_resize: (): number => {
+				const mask = h.resizePendingMask;
+				h.resizePendingMask = 0;
+				return mask;
+			},
+			wasm_driver_block_resize_done: (dev: number, sizeBytes: bigint, err: number): void => {
+				h.onResizeDone(dev, Number(sizeBytes), err);
+			},
 		};
+	}
+
+	/** Notify the guest kernel that disk `dev`'s capacity changed and wait for set_capacity_and_notify(). */
+	async notifyResize(dev: number, opts: { timeout?: number } = {}): Promise<number> {
+		if (this.k.result) {
+			return Promise.reject(new Error(`block resize: the kernel has ended (${this.k.result.reason})`));
+		}
+		if (!Number.isInteger(dev) || dev < 0 || dev >= this.disks.length) {
+			return Promise.reject(new Error(`block resize: disk index ${dev} is outside 0..${Math.max(0, this.disks.length - 1)}`));
+		}
+		const d = this.disks[dev]!;
+		d.refreshSize?.();
+		if (!Number.isSafeInteger(d.size) || d.size <= 0 || d.size % 512 !== 0) {
+			return Promise.reject(new Error(`block resize: disk ${dev} has invalid size ${d.size}`));
+		}
+		const hasResize = WebAssembly.Module.imports(this.k.opts.module).some(
+			(i) => i.module === "unkernel" && i.name === "wasm_driver_block_poll_resize",
+		);
+		if (!hasResize) {
+			return Promise.reject(new Error("block resize: this kernel build does not support live block capacity notifications"));
+		}
+		const timeoutMs = opts.timeout ?? 15_000;
+		return new Promise<number>((resolve, reject) => {
+			const entry = {
+				resolve,
+				reject,
+				timer: setTimeout(() => {
+					const list = this.resizeWaiters.get(dev);
+					if (list) {
+						const idx = list.indexOf(entry);
+						if (idx >= 0) list.splice(idx, 1);
+						if (list.length === 0) this.resizeWaiters.delete(dev);
+					}
+					reject(new Error(`block resize: timed out after ${timeoutMs} ms waiting for wd${String.fromCharCode(97 + dev)}`));
+				}, timeoutMs),
+			};
+			let list = this.resizeWaiters.get(dev);
+			if (!list) {
+				list = [];
+				this.resizeWaiters.set(dev, list);
+			}
+			list.push(entry);
+			// Linux can dispatch on CPU 1 as soon as it observes the IRQ.
+			const size = this.directSizes.get(dev);
+			if (size) Atomics.store(size, 0, BigInt(d.size));
+			this.resizePendingMask |= (1 << dev);
+			this.raise();
+		});
+	}
+
+	onResizeDone(dev: number, sizeBytes: number, err: number): void {
+		const list = this.resizeWaiters.get(dev);
+		if (!list || list.length === 0) return;
+		this.resizeWaiters.delete(dev);
+		for (const w of list) {
+			clearTimeout(w.timer);
+			if (err !== 0) {
+				w.reject(new Error(`block resize failed for wd${String.fromCharCode(97 + dev)} with errno ${err}`));
+			} else {
+				w.resolve(sizeBytes);
+			}
+		}
+	}
+
+	failResizeWaiters(reason: string): void {
+		for (const list of this.resizeWaiters.values()) {
+			for (const w of list) {
+				clearTimeout(w.timer);
+				w.reject(new Error(`block resize: the kernel ended (${reason})`));
+			}
+		}
+		this.resizeWaiters.clear();
+		this.resizePendingMask = 0;
 	}
 
 	submit(reqPtr: bigint): number {

@@ -283,6 +283,8 @@ export class WorkerKernel implements KernelHandle {
 	#nextCpuResize = 1;
 	#memResizes = new Map<number, { resolve: (mib: number) => void; reject: (e: Error) => void }>();
 	#nextMemResize = 1;
+	#diskResizes = new Map<number, { resolve: (bytes: number) => void; reject: (e: Error) => void }>();
+	#nextDiskResize = 1;
 	/**
 	 * Snapshots asked of the worker, by id. With a commit: the snapshot the
 	 * worker holds the kernel for ("snapshot-held"), the commit's signal, and
@@ -460,6 +462,10 @@ export class WorkerKernel implements KernelHandle {
 		case "stats":
 			this.#setStats(m.stats);
 			this.#disks = m.disks;
+			if (typeof m.memoryMiB === "number" && m.memoryMiB >= 1) this.memoryMiB = m.memoryMiB;
+			break;
+		case "memory-state":
+			if (m.memoryMiB >= 1) this.memoryMiB = m.memoryMiB;
 			break;
 		case "disk-error": {
 			const e = Object.assign(new Error(m.error.message), { name: m.error.name, stack: m.error.stack });
@@ -631,8 +637,17 @@ export class WorkerKernel implements KernelHandle {
 				this.memoryMiB = m.memoryMiB;
 				w.resolve(m.memoryMiB);
 			} else {
+				if (typeof m.memoryMiB === "number" && m.memoryMiB >= 1) this.memoryMiB = m.memoryMiB;
 				w.reject(new Error(m.error));
 			}
+			break;
+		}
+		case "resize-disk-result": {
+			const w = this.#diskResizes.get(m.id);
+			this.#diskResizes.delete(m.id);
+			if (!w) break;
+			if (m.ok) w.resolve(m.sizeBytes);
+			else w.reject(new Error(m.error));
 			break;
 		}
 		case "exit":
@@ -761,6 +776,8 @@ export class WorkerKernel implements KernelHandle {
 		this.#cpuResizes.clear();
 		for (const w of this.#memResizes.values()) w.reject(new Error(`memory resize: the kernel worker has ended (${res.reason})`));
 		this.#memResizes.clear();
+		for (const w of this.#diskResizes.values()) w.reject(new Error(`block resize: the kernel worker has ended (${res.reason})`));
+		this.#diskResizes.clear();
 		this.#endpoint.terminate();
 		this.#resolveExit(res);
 	}
@@ -827,6 +844,16 @@ export class WorkerKernel implements KernelHandle {
 		return new Promise((resolve, reject) => {
 			this.#memResizes.set(id, { resolve, reject });
 			this.#endpoint.post({ t: "set-memory", id, memoryMiB, timeout: opts?.timeout });
+		});
+	}
+
+	/** Notify guest kwblk that disk `dev` changed capacity on the host and return the new byte size. */
+	resizeDisk(dev: number, opts?: { timeout?: number }): Promise<number> {
+		if (this.#result) return Promise.reject(new Error(`block resize: the kernel has ended (${this.#result.reason})`));
+		const id = this.#nextDiskResize++;
+		return new Promise((resolve, reject) => {
+			this.#diskResizes.set(id, { resolve, reject });
+			this.#endpoint.post({ t: "resize-disk", id, dev, timeout: opts?.timeout });
 		});
 	}
 

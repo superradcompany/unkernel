@@ -79,6 +79,11 @@ export class FileDisk implements BlockDevice {
 		}
 	}
 
+	refreshSize(): number {
+		this.size = fs.fstatSync(this.fd).size;
+		return this.size;
+	}
+
 	/** The sidecar file with the write generation. */
 	get sidecar(): string {
 		return `${this.path}.kwsnap`;

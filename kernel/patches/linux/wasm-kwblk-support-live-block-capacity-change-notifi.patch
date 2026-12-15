@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel <unkernel@superradcompany.com>
+Date: Mon, 14 Dec 2026 23:37:40 +0000
+Subject: [PATCH] wasm: kwblk: support live block capacity-change notifications
+
+Allow the JavaScript host to notify the guest kernel when a kwblk device changes capacity at runtime so BLKGETSIZE64 and online filesystem resize ioctls (such as EXT4_IOC_RESIZE_FS) observe the grown size immediately.
+---
+ drivers/block/kwblk.c | 68 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 62 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/block/kwblk.c b/drivers/block/kwblk.c
+--- a/drivers/block/kwblk.c
++++ b/drivers/block/kwblk.c
+@@ -42,6 +42,7 @@
+  * Disks are named wda, wdb, ... and probed once at boot from the host's list.
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/blk-mq.h>
+ #include <linux/blkdev.h>
+ #include <linux/init.h>
+@@ -50,6 +51,7 @@
+ #include <linux/module.h>
+ #include <linux/notifier.h>
+ #include <linux/slab.h>
++#include <linux/workqueue.h>
+ #include <asm/irq.h>
+ #include <asm/wasm.h>
+ 
+@@ -72,6 +74,7 @@ enum {
+ #define KWBLK_F_DISCARD		(1U << 2)	/* accepts discard */
+ #define KWBLK_F_WRITE_ZEROES	(1U << 3)	/* accepts write-zeroes */
+ #define KWBLK_F_ANY_CPU		(1U << 4)	/* reads may be submitted on any CPU */
++#define KWBLK_F_RESIZE		(1U << 5)	/* host provides resize imports */
+ 
+ /* wasm_driver_block_submit() on a CPU other than 0: not served there, send it to CPU 0. */
+ #define KWBLK_SUBMIT_DEFER	2
+@@ -104,6 +107,10 @@ int wasm_driver_block_submit(struct kwblk_req *req)
+ 	__unkernel_import(wasm_driver_block_submit);
+ struct kwblk_req *wasm_driver_block_reap(void)
+ 	__unkernel_import(wasm_driver_block_reap);
++u32 wasm_driver_block_poll_resize(void)
++	__unkernel_import(wasm_driver_block_poll_resize);
++void wasm_driver_block_resize_done(u32 dev, u64 size_bytes, s32 err)
++	__unkernel_import(wasm_driver_block_resize_done);
+ 
+ struct kwblk_dev {
+ 	u32 index;
+@@ -115,6 +122,42 @@ struct kwblk_dev {
+ static int kwblk_major;
+ static unsigned int kwblk_ndevs;
+ static struct kwblk_dev *kwblk_devs[KWBLK_MAX_DEVS];
++static bool kwblk_can_resize;
++static atomic_t kwblk_resize_mask = ATOMIC_INIT(0);
++
++/* CPU 0 process context: re-query host size and update gendisk capacity. */
++static void kwblk_resize_work_fn(struct work_struct *work)
++{
++	struct kwblk_info info;
++	struct kwblk_dev *kd;
++	u32 mask, i;
++
++	while ((mask = (u32)atomic_xchg(&kwblk_resize_mask, 0)) != 0) {
++		for (i = 0; i < KWBLK_MAX_DEVS; i++) {
++			if (!(mask & (1U << i)))
++				continue;
++			kd = kwblk_devs[i];
++			if (!kd) {
++				wasm_driver_block_resize_done(i, 0, -ENODEV);
++				continue;
++			}
++			memset(&info, 0, sizeof(info));
++			if (wasm_driver_block_info(i, &info) < 0 || !info.size) {
++				wasm_driver_block_resize_done(i, kd->info.size, -EIO);
++				continue;
++			}
++			if (info.size != kd->info.size) {
++				kd->info.size = info.size;
++				set_capacity_and_notify(kd->disk,
++							info.size >> SECTOR_SHIFT);
++				pr_info("kwblk: %s: resized to %llu MiB\n",
++					kd->disk->disk_name, info.size >> 20);
++			}
++			wasm_driver_block_resize_done(i, kd->info.size, 0);
++		}
++	}
++}
++static DECLARE_WORK(kwblk_resize_work, kwblk_resize_work_fn);
+ 
+ /* Hand @rq to the host, or end it if the host finished it at once. */
+ static void kwblk_submit(struct request *rq)
+@@ -244,6 +287,7 @@ static blk_status_t kwblk_queue_rq(struct blk_mq_hw_ctx *hctx,
+ static irqreturn_t kwblk_irq(int irq, void *dev_id)
+ {
+ 	struct kwblk_req *req;
++	u32 resized;
+ 	bool any = false;
+ 
+ #ifdef CONFIG_SMP
+@@ -255,6 +299,16 @@ static irqreturn_t kwblk_irq(int irq, void *dev_id)
+ 				   errno_to_blk_status(req->status));
+ 		any = true;
+ 	}
++	resized = kwblk_can_resize ? wasm_driver_block_poll_resize() : 0;
++	if (resized) {
++		atomic_or((int)resized, &kwblk_resize_mask);
++#ifdef CONFIG_SMP
++		queue_work_on(0, system_percpu_wq, &kwblk_resize_work);
++#else
++		schedule_work(&kwblk_resize_work);
++#endif
++		any = true;
++	}
+ 	return any ? IRQ_HANDLED : IRQ_NONE;
+ }
+ 
+@@ -337,12 +391,11 @@ static int __init kwblk_add(u32 index, const struct kwblk_info *info)
+ 	return err;
+ }
+ 
+-#ifdef CONFIG_SMP
+ /*
+  * A snapshot was restored into a new host, which may not serve reads on
+  * other CPUs (one older than KWBLK_F_ANY_CPU calls that a fatal error), or
+  * may serve them where the saving host did not: take the flag from it
+- * again. The other flags shaped the queue at probe and stay.
++ * again. Recheck resize imports even on UP. The other flags shaped the queue at probe and stay.
+  */
+ static int kwblk_restored(struct notifier_block *nb, unsigned long action, void *data)
+ {
+@@ -350,6 +403,7 @@ static int kwblk_restored(struct notifier_block *nb, unsigned long action, void
+ 	struct kwblk_dev *kd;
+ 	u32 i;
+ 
++	kwblk_can_resize = false;
+ 	for (i = 0; i < KWBLK_MAX_DEVS; i++) {
+ 		kd = kwblk_devs[i];
+ 		if (!kd)
+@@ -357,6 +411,8 @@ static int kwblk_restored(struct notifier_block *nb, unsigned long action, void
+ 		memset(&info, 0, sizeof(info));
+ 		if (wasm_driver_block_info(i, &info) < 0)
+ 			info.flags = 0;
++		if (info.flags & KWBLK_F_RESIZE)
++			kwblk_can_resize = true;
+ 		if (info.flags & KWBLK_F_ANY_CPU)
+ 			kd->info.flags |= KWBLK_F_ANY_CPU;
+ 		else
+@@ -368,7 +424,6 @@ static int kwblk_restored(struct notifier_block *nb, unsigned long action, void
+ static struct notifier_block kwblk_restore_nb = {
+ 	.notifier_call = kwblk_restored,
+ };
+-#endif
+ 
+ static int __init kwblk_init(void)
+ {
+@@ -393,13 +448,14 @@ static int __init kwblk_init(void)
+ 			break;
+ 		if (!info.size)
+ 			continue;
+-		if (!kwblk_add(i, &info))
++		if (!kwblk_add(i, &info)) {
+ 			kwblk_ndevs++;
++			if (info.flags & KWBLK_F_RESIZE)
++				kwblk_can_resize = true;
++		}
+ 	}
+-#ifdef CONFIG_SMP
+ 	/* Run in kwparkd, on CPU 0, before any other task resumes. */
+ 	kw_park_register_restore_notifier(&kwblk_restore_nb);
+-#endif
+ 	return 0;
+ }
+ device_initcall(kwblk_init);

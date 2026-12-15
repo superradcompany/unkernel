@@ -91,6 +91,12 @@ export interface KernelSnapshot {
 	 * ones). A restore needs the same number: each task is held on its CPU.
 	 */
 	cpus?: number;
+	/**
+	 * Effective guest memory in MiB at the snapshot (may be below the Wasm
+	 * linear memory ceiling when kwballoon holds pages; absent in older
+	 * snapshots, which fall back to the restoring config or linear ceiling).
+	 */
+	memoryMiB?: number;
 	memory64: boolean;
 	/**
 	 * All of the kernel's memory; the pages it reported free are zero. One of
@@ -472,7 +478,9 @@ export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
 	const isZero = !known && hasSimd() ? isZeroUnindexedChunk : isZeroChunk;
 	for (let off = 0, c = 0; off < mem.byteLength; off += CHUNK, c++) if ((!known || known[c]) && !isZero(mem, off)) chunks.push(c);
 	const header = encoder.encode(JSON.stringify({
-		version: s.version, fingerprint: s.fingerprint, cpus: s.cpus ?? 1, memory64: s.memory64, memoryBytes: mem.byteLength,
+		version: s.version, fingerprint: s.fingerprint, cpus: s.cpus ?? 1,
+		...(Number.isInteger(s.memoryMiB) && s.memoryMiB! > 0 ? { memoryMiB: s.memoryMiB } : {}),
+		memory64: s.memory64, memoryBytes: mem.byteLength,
 		freeBytes: s.freeBytes ?? 0, monotonicMs: s.monotonicMs, consoleSize: s.consoleSize, inputBytes: s.input.length, chunks: chunks.length,
 		disks: s.disks, devices: s.devices, ...(s.ttys?.length ? { ttys: s.ttys } : {}),
 	}));
@@ -516,6 +524,7 @@ export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 	}
 	usedChunks.set(memory, used);
 	const ttys = Array.isArray(h.ttys) ? (h.ttys as TtySessionSnapshot[]).filter((t) => t && typeof t.id === "string") : [];
-	return { version: 1, fingerprint: h.fingerprint, cpus: Number.isInteger(h.cpus) && h.cpus > 1 ? h.cpus : 1, memory64: h.memory64, memory, freeBytes: h.freeBytes ?? 0, monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input,
+	const memoryMiB = Number.isInteger(h.memoryMiB) && h.memoryMiB > 0 ? h.memoryMiB as number : undefined;
+	return { version: 1, fingerprint: h.fingerprint, cpus: Number.isInteger(h.cpus) && h.cpus > 1 ? h.cpus : 1, ...(memoryMiB ? { memoryMiB } : {}), memory64: h.memory64, memory, freeBytes: h.freeBytes ?? 0, monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input,
 		disks: Array.isArray(h.disks) ? h.disks : [], devices: h.devices && typeof h.devices === "object" ? h.devices : {}, ...(ttys.length ? { ttys } : {}) };
 }
